@@ -155,7 +155,7 @@ impl SessionLog {
             file: std::io::BufWriter::new(file),
             text: PlainText::new(),
         };
-        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let now = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S");
         writeln!(log.file, "=== {session}, {now} ===")?;
         log.file.flush()?;
         Ok(log)
@@ -188,7 +188,7 @@ pub fn session_file_name(name: &str, extension: &str) -> String {
             }
         })
         .collect();
-    let now = chrono::Local::now().format("%Y-%m-%d %H-%M-%S");
+    let now = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H-%M-%S");
     format!("{} {now}.{extension}", safe.trim())
 }
 
