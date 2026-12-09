@@ -37,7 +37,7 @@ egui = { version = "0.37.0", features = ["monochrome_emoji_fonts"] }
 egui_kittest = { version = "0.37.0", features = ["wgpu", "snapshot"] }
 insta = "1.49.0"
 jiff = "1.1.0"
-egui_tiles = "0.18.0"
+egui_tiles = "0.19.0"
 keyring = "4.2.0"
 proptest = "1.12.0"
 serial2-tokio = { version = "0.1.25", features = ["unix", "windows"] }
