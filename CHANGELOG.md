@@ -4,6 +4,22 @@ All notable changes are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.1] - 2026-12-10
+
+### Security
+
+- The built-in SSH agent reported success when locked with an empty passphrase (`ssh-add -x`)
+  but stayed unlocked, and did not slow down repeated wrong unlock attempts. Fixed in `russh`
+  0.66.
+- Signing with ECDSA P-521 keys could leak the private key in some cases (RUSTSEC-2026-0662).
+  Fixed in `p521` 0.14.1.
+- Updated `url`, `serde_json` and `curve25519-dalek` for advisories that do not affect how
+  Rooste SSH uses them.
+
+### Changed
+
+- Updated dependencies, including egui 0.38, `russh` 0.66 and `russh-sftp` 4.
+
 ## [0.6.0] - 2026-11-20
 
 ### Added
@@ -162,6 +178,7 @@ The first release.
 - Windows MSI installer and portable zip; Linux `.deb`, `.rpm`, AppImage, `.tar.gz` and Flatpak.
 - Optional check for new releases at startup.
 
+[0.6.1]: https://github.com/rooste-ssh/rooste-ssh/releases/tag/v0.6.1
 [0.6.0]: https://github.com/rooste-ssh/rooste-ssh/releases/tag/v0.6.0
 [0.5.1]: https://github.com/rooste-ssh/rooste-ssh/releases/tag/v0.5.1
 [0.5.0]: https://github.com/rooste-ssh/rooste-ssh/releases/tag/v0.5.0
