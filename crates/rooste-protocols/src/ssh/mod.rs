@@ -496,7 +496,10 @@ impl Parts {
 
     fn russh_config(&self, config: &SshConfig) -> Arc<client::Config> {
         Arc::new(client::Config {
-            preferred: algorithms::preferred(config.allow_legacy_algorithms),
+            preferred: algorithms::preferred_for_host(
+                config.allow_legacy_algorithms,
+                &known_hosts::known_key_types(&config.known_hosts, &config.host, config.port),
+            ),
             keepalive_interval: config.keepalive_interval,
             nodelay: true,
             ..Default::default()

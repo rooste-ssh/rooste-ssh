@@ -11,7 +11,8 @@ use rooste_protocols::ssh::{
 };
 
 const PROMPT_ATTEMPTS: usize = 3;
-const DEFAULT_KEYS: [&str; 3] = ["id_ed25519", "id_ecdsa", "id_rsa"];
+// The post-quantum key first, as OpenSSH 10.6 tries it.
+const DEFAULT_KEYS: [&str; 4] = ["id_mldsa44_ed25519", "id_ed25519", "id_ecdsa", "id_rsa"];
 
 #[derive(Debug, Clone)]
 pub struct Methods {

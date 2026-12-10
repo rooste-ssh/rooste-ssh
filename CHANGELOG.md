@@ -4,6 +4,19 @@ All notable changes are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Post-quantum keys: the key generator can make ML-DSA-44 + Ed25519 keys
+  (`ssh-mldsa44-ed25519`), and they work for logging in, in the built-in agent and as server host
+  keys. Servers need OpenSSH 10.6 or newer, so Ed25519 stays the recommended default. Connections
+  already used a post-quantum key exchange (`mlkem768x25519-sha256`) where the server supports it.
+- New hosts are checked with their post-quantum host key when they have one. For hosts already in
+  `known_hosts`, the key type recorded there is still used, so upgrading a server doesn't trigger
+  a new-host prompt.
+- `rooste-cli` also tries `~/.ssh/id_mldsa44_ed25519`, as OpenSSH does.
+
 ## [0.6.1] - 2026-12-10
 
 ### Security

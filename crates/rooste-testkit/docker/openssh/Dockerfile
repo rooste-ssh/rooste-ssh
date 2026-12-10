@@ -1,6 +1,7 @@
 # OpenSSH server used by integration tests. Build from crates/rooste-testkit/docker. Test-only credentials: rooste/rooste,
 # plus the client keys from crates/rooste-testkit/keys.
-ARG ALPINE=3.24
+# 3.25 has OpenSSH 10.6, the first with post-quantum (ML-DSA) keys on by default.
+ARG ALPINE=3.25
 FROM alpine:${ALPINE}
 
 RUN apk add --no-cache openssh \

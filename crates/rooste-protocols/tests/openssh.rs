@@ -82,6 +82,39 @@ async fn agent_login() {
     login(&Auth::Agent(AgentSource::Path(agent.path().to_owned()))).await;
 }
 
+/// Post-quantum keys need OpenSSH 10.6, which the Linux (Docker) server has.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires an OpenSSH server"]
+async fn post_quantum_key_login() {
+    let client = login(&Auth::PublicKey(Arc::new(private_key(
+        "id_mldsa44_ed25519",
+    ))))
+    .await;
+    assert_echo(&client).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires an OpenSSH server"]
+async fn post_quantum_key_login_through_the_agent() {
+    let agent = TestAgent::start_with(&["id_mldsa44_ed25519"]).await;
+    login(&Auth::Agent(AgentSource::Path(agent.path().to_owned()))).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires an OpenSSH server"]
+async fn new_hosts_get_the_post_quantum_host_key() {
+    let fixture = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(&fixture, &dir);
+    connect(&config).await.expect("connect");
+    let types = known_hosts::known_key_types(&config.known_hosts, &config.host, config.port);
+    assert_eq!(types.len(), 1, "{types:?}");
+    assert_eq!(types[0].to_string(), "ssh-mldsa44-ed25519");
+}
+
 #[tokio::test]
 #[ignore = "requires an OpenSSH server"]
 async fn wrong_password_is_rejected() {
@@ -107,6 +140,8 @@ async fn strict_policy_rejects_unknown_host() {
     assert!(matches!(err, SshError::HostKeyRejected { .. }), "{err:?}");
 }
 
+/// The Linux server also has a post-quantum host key, which would look like a new
+/// host; a known Ed25519 entry must still be checked against its Ed25519 key.
 #[tokio::test]
 #[ignore = "requires an OpenSSH server"]
 async fn changed_host_key_is_refused() {

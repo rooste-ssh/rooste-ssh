@@ -35,8 +35,8 @@ struct Args {
     #[arg(short = 'l', long)]
     user: Option<String>,
 
-    /// Private key file; may be repeated. Defaults to ~/.ssh/id_ed25519,
-    /// id_ecdsa and id_rsa
+    /// Private key file; may be repeated. Defaults to ~/.ssh/id_mldsa44_ed25519,
+    /// id_ed25519, id_ecdsa and id_rsa
     #[arg(short = 'i', long = "identity", value_name = "FILE")]
     identities: Vec<PathBuf>,
 

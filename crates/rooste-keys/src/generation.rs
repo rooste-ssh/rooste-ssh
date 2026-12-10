@@ -14,17 +14,27 @@ pub enum KeyType {
     /// Recommended: small, fast and widely supported.
     #[default]
     Ed25519,
+    /// Post-quantum hybrid of ML-DSA-44 and Ed25519. Servers need OpenSSH
+    /// 10.6 or newer.
+    MlDsa44Ed25519,
     EcdsaP256,
     Rsa3072,
     Rsa4096,
 }
 
 impl KeyType {
-    pub const ALL: [KeyType; 4] = [Self::Ed25519, Self::EcdsaP256, Self::Rsa3072, Self::Rsa4096];
+    pub const ALL: [KeyType; 5] = [
+        Self::Ed25519,
+        Self::MlDsa44Ed25519,
+        Self::EcdsaP256,
+        Self::Rsa3072,
+        Self::Rsa4096,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Ed25519 => "Ed25519 (recommended)",
+            Self::MlDsa44Ed25519 => "ML-DSA-44 + Ed25519 (post-quantum, needs OpenSSH 10.6+)",
             Self::EcdsaP256 => "ECDSA P-256",
             Self::Rsa3072 => "RSA 3072",
             Self::Rsa4096 => "RSA 4096",
@@ -35,6 +45,7 @@ impl KeyType {
     pub fn file_name(self) -> &'static str {
         match self {
             Self::Ed25519 => "id_ed25519",
+            Self::MlDsa44Ed25519 => "id_mldsa44_ed25519",
             Self::EcdsaP256 => "id_ecdsa",
             Self::Rsa3072 | Self::Rsa4096 => "id_rsa",
         }
@@ -46,6 +57,7 @@ pub fn generate(kind: KeyType, comment: &str) -> Result<PrivateKey, KeyError> {
     let mut rng = rand::rng();
     let mut key = match kind {
         KeyType::Ed25519 => PrivateKey::random(&mut rng, Algorithm::Ed25519)?,
+        KeyType::MlDsa44Ed25519 => PrivateKey::random(&mut rng, Algorithm::MlDsa44Ed25519)?,
         KeyType::EcdsaP256 => PrivateKey::random(
             &mut rng,
             Algorithm::Ecdsa {
@@ -113,7 +125,11 @@ mod tests {
 
     #[test]
     fn generates_each_fast_type() {
-        for kind in [KeyType::Ed25519, KeyType::EcdsaP256] {
+        for kind in [
+            KeyType::Ed25519,
+            KeyType::MlDsa44Ed25519,
+            KeyType::EcdsaP256,
+        ] {
             let key = generate(kind, "me@laptop").unwrap();
             assert_eq!(key.comment().as_str_lossy(), "me@laptop");
             let line = public_line(key.public_key());
@@ -124,6 +140,27 @@ mod tests {
             generate(KeyType::Ed25519, "").unwrap().public_key(),
             "keys are random"
         );
+    }
+
+    #[test]
+    fn post_quantum_keys_save_load_and_sign() {
+        let key = generate(KeyType::MlDsa44Ed25519, "pq").unwrap();
+        assert_eq!(key.algorithm(), Algorithm::MlDsa44Ed25519);
+        assert!(public_line(key.public_key()).starts_with("ssh-mldsa44-ed25519 "));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KeyType::MlDsa44Ed25519.file_name());
+        save_openssh(&key, &path, Some("pq-secret")).unwrap();
+        let loaded = crate::load(&fs::read_to_string(&path).unwrap(), Some("pq-secret")).unwrap();
+        assert_eq!(loaded.public_key(), key.public_key());
+
+        let hash = russh::keys::HashAlg::Sha512;
+        let signature = loaded.sign("rooste-test", hash, b"challenge").unwrap();
+        let public = key.public_key();
+        public
+            .verify("rooste-test", b"challenge", &signature)
+            .unwrap();
+        assert!(public.verify("rooste-test", b"other", &signature).is_err());
     }
 
     #[test]

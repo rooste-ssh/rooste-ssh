@@ -44,7 +44,10 @@ const LEGACY_KEX: &[kex::Name] = &[
     kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
 ];
 
+// Host keys, best first. As in OpenSSH 10.6, the post-quantum hybrid comes
+// first; `preferred_for_host` moves types already in known_hosts ahead.
 const MODERN_KEYS: &[Algorithm] = &[
+    Algorithm::MlDsa44Ed25519,
     Algorithm::Ed25519,
     Algorithm::Ecdsa {
         curve: EcdsaCurve::NistP256,
@@ -64,6 +67,7 @@ const MODERN_KEYS: &[Algorithm] = &[
 ];
 
 const LEGACY_KEYS: &[Algorithm] = &[
+    Algorithm::MlDsa44Ed25519,
     Algorithm::Ed25519,
     Algorithm::Ecdsa {
         curve: EcdsaCurve::NistP256,
@@ -137,6 +141,29 @@ pub fn preferred(allow_legacy: bool) -> Preferred {
     }
 }
 
+/// Algorithm preferences for a session with a host whose known_hosts entries
+/// have keys of the types in `known`. Host key types already recorded come
+/// first (keeping their order), so a server that also has a newer key type
+/// still shows the key we know instead of one that looks like a new host.
+pub fn preferred_for_host(allow_legacy: bool, known: &[Algorithm]) -> Preferred {
+    let mut preferred = preferred(allow_legacy);
+    let is_known = |algorithm: &Algorithm| known.iter().any(|k| same_key_type(k, algorithm));
+    let (mut keys, rest): (Vec<_>, Vec<_>) =
+        preferred.key.iter().cloned().partition(|a| is_known(a));
+    keys.extend(rest);
+    preferred.key = Cow::Owned(keys);
+    preferred
+}
+
+/// Whether host keys of these algorithms are the same kind of key. RSA keys
+/// are stored as `ssh-rsa` but signed with any of the RSA hashes.
+fn same_key_type(a: &Algorithm, b: &Algorithm) -> bool {
+    match (a, b) {
+        (Algorithm::Rsa { .. }, Algorithm::Rsa { .. }) => true,
+        _ => a == b,
+    }
+}
+
 /// Whether the named algorithm is only offered when legacy mode is enabled.
 pub fn is_legacy(name: &str) -> bool {
     let modern = preferred(false);
@@ -191,6 +218,49 @@ mod tests {
                 assert!(!name.contains(banned), "{name} must never be offered");
             }
         }
+    }
+
+    #[test]
+    fn post_quantum_host_keys_come_first_for_new_hosts() {
+        let modern = preferred(false);
+        assert_eq!(modern.key[0].to_string(), "ssh-mldsa44-ed25519");
+        let fresh = preferred_for_host(false, &[]);
+        assert_eq!(fresh.key, modern.key);
+    }
+
+    #[test]
+    fn known_host_key_types_come_first() {
+        let rsa_known = [Algorithm::Rsa { hash: None }];
+        let names: Vec<String> = preferred_for_host(false, &rsa_known)
+            .key
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "rsa-sha2-512",
+                "rsa-sha2-256",
+                "ssh-mldsa44-ed25519",
+                "ssh-ed25519",
+                "ecdsa-sha2-nistp256",
+                "ecdsa-sha2-nistp384",
+                "ecdsa-sha2-nistp521",
+            ]
+        );
+
+        let both = [Algorithm::Ed25519, Algorithm::MlDsa44Ed25519];
+        let order = preferred_for_host(false, &both).key;
+        assert_eq!(
+            order[0],
+            Algorithm::MlDsa44Ed25519,
+            "keeps the preferred order"
+        );
+        assert_eq!(order[1], Algorithm::Ed25519);
+
+        let legacy = preferred_for_host(true, &[Algorithm::Ed25519]).key;
+        assert_eq!(legacy[0], Algorithm::Ed25519);
+        assert_eq!(legacy.len(), preferred(true).key.len(), "nothing dropped");
     }
 
     #[test]
