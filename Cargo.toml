@@ -60,7 +60,23 @@ rfd = "0.18.0"
 rhai = { version = "1.26.1", default-features = false, features = ["std"] }
 rpassword = "7.5.4"
 russh-sftp = "4.0.0"
-russh = { version = "0.65.0", default-features = false, features = ["ring", "flate2", "rsa"] }
+# Defaults off to use ring instead of aws-lc-rs. Since 0.66 the algorithms
+# are features too: enable what algorithms.rs offers (SHA-1 and AES-CBC for
+# legacy mode) plus encrypted/PuTTY key files. No DSA or 3DES.
+russh = { version = "0.66.1", default-features = false, features = [
+    "ring",
+    "flate2",
+    "key-rsa",
+    "key-ecdsa",
+    "key-encryption",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "cipher-aes-gcm",
+    "cipher-aes-ctr",
+    "cipher-aes-cbc",
+    "hash-sha1",
+] }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time", "signal", "fs"] }
