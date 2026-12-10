@@ -1,7 +1,7 @@
 # An OpenSSH server that only offers outdated algorithms, like an old
 # network device. rooste-ssh must refuse it by default and connect when
 # legacy algorithms are enabled. Build from crates/rooste-testkit/docker.
-FROM alpine:3.24
+FROM alpine:3.25
 
 RUN apk add --no-cache openssh \
     && ssh-keygen -A \
