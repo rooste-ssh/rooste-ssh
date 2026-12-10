@@ -4616,7 +4616,7 @@ dependencies = [
 
 [[package]]
 name = "rooste-cli"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -4631,7 +4631,7 @@ dependencies = [
 
 [[package]]
 name = "rooste-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "proptest",
  "serde",
@@ -4644,7 +4644,7 @@ dependencies = [
 
 [[package]]
 name = "rooste-keys"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "aes",
  "argon2",
@@ -4665,7 +4665,7 @@ dependencies = [
 
 [[package]]
 name = "rooste-protocols"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "aes",
  "base64ct",
@@ -4684,7 +4684,7 @@ dependencies = [
 
 [[package]]
 name = "rooste-sftp"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "rooste-protocols",
  "rooste-testkit",
@@ -4696,7 +4696,7 @@ dependencies = [
 
 [[package]]
 name = "rooste-ssh"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "arboard",
  "eframe",
@@ -4725,7 +4725,7 @@ dependencies = [
 
 [[package]]
 name = "rooste-terminal"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "alacritty_terminal",
  "criterion",
@@ -4735,7 +4735,7 @@ dependencies = [
 
 [[package]]
 name = "rooste-testkit"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "futures",
  "hex",
@@ -4747,7 +4747,7 @@ dependencies = [
 
 [[package]]
 name = "rooste-tmux"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "proptest",
  "thiserror 2.0.21",
