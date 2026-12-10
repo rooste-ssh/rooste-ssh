@@ -62,13 +62,15 @@ rpassword = "7.5.4"
 russh-sftp = "4.0.0"
 # Defaults off to use ring instead of aws-lc-rs. Since 0.66 the algorithms
 # are features too: enable what algorithms.rs offers (SHA-1 and AES-CBC for
-# legacy mode) plus encrypted/PuTTY key files. No DSA or 3DES.
+# legacy mode), encrypted/PuTTY key files and ML-DSA (post-quantum) keys.
+# No DSA or 3DES.
 russh = { version = "0.66.1", default-features = false, features = [
     "ring",
     "flate2",
     "key-rsa",
     "key-ecdsa",
     "key-encryption",
+    "key-mldsa",
     "kex-dh",
     "kex-ecdh",
     "kex-mlkem",

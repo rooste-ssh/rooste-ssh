@@ -133,9 +133,9 @@ rooste-cli user@host ls                           # run a command
 rooste-cli -J bastion -L 5432:db:5432 -N user@host   # jump host + port forward
 ```
 
-`rooste-cli` tries the SSH agent, then `~/.ssh/id_ed25519`, `id_ecdsa` and `id_rsa` (or keys given
-with `-i`), then answers the server's questions (a password, one-time codes). Run
-`rooste-cli --help` for all options.
+`rooste-cli` tries the SSH agent, then `~/.ssh/id_mldsa44_ed25519`, `id_ed25519`, `id_ecdsa` and
+`id_rsa` (or keys given with `-i`), then answers the server's questions (a password, one-time
+codes). Run `rooste-cli --help` for all options.
 
 ## Configuration
 

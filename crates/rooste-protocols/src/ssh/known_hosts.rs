@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use russh::keys::{self, HashAlg, PublicKey};
+use russh::keys::{self, Algorithm, HashAlg, PublicKey};
 
 /// Result of looking a host key up in `known_hosts`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +42,14 @@ pub fn check(
         Err(keys::Error::KeyChanged { line }) => Ok(HostKeyStatus::Changed { line }),
         Err(e) => Err(e),
     }
+}
+
+/// The types of the keys recorded for `host:port` in the `known_hosts` file
+/// at `path`. Empty if there are none or the file can't be read.
+pub fn known_key_types(path: &Path, host: &str, port: u16) -> Vec<Algorithm> {
+    keys::known_hosts::known_host_keys_path(host, port, path)
+        .map(|keys| keys.into_iter().map(|(_, key)| key.algorithm()).collect())
+        .unwrap_or_default()
 }
 
 /// Append `key` for `host:port` to the `known_hosts` file at `path`,
@@ -158,6 +166,20 @@ mod tests {
             HostKeyStatus::Unknown,
             "port is part of the host identity"
         );
+    }
+
+    #[test]
+    fn lists_the_key_types_known_for_a_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        assert!(known_key_types(&path, "example.com", 22).is_empty());
+        learn(&path, "example.com", 22, &key_a()).unwrap();
+        learn(&path, "other.example", 22, &public_key("id_rsa")).unwrap();
+        assert_eq!(
+            known_key_types(&path, "example.com", 22),
+            [Algorithm::Ed25519]
+        );
+        assert!(known_key_types(&path, "example.com", 2222).is_empty());
     }
 
     #[test]

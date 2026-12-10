@@ -128,10 +128,10 @@ Each milestone is done only when its tests pass in CI on **both Linux and Window
 - Key generator, `.ppk` import/export.
 - Built-in SSH agent.
 - Done: file panel per tab (browse, download with progress and cancel, upload by drag and drop,
-  new folder, rename, delete); key generator (Ed25519, ECDSA P-256, RSA 3072/4096, optional
-  passphrase); PuTTY ⇄ OpenSSH key converter (PPK v2/v3 import, v3 export checked with
-  PuTTYgen 0.83); built-in agent on a Unix socket or named pipe, usable by rooste-ssh sessions
-  and other programs. `.ppk` keys also work directly as profile key files.
+  new folder, rename, delete); key generator (Ed25519, post-quantum ML-DSA-44 + Ed25519, ECDSA
+  P-256, RSA 3072/4096, optional passphrase); PuTTY ⇄ OpenSSH key converter (PPK v2/v3 import,
+  v3 export checked with PuTTYgen 0.83); built-in agent on a Unix socket or named pipe, usable
+  by rooste-ssh sessions and other programs. `.ppk` keys also work directly as profile key files.
 
 ### M5b — Extra protocols ✅
 - **Raw TCP:** plain `tokio` TCP stream.
@@ -231,7 +231,7 @@ Windows-only code (named-pipe agent, registry import) gets Windows-only tests.
 
 | Tier | Algorithms | Behavior |
 |---|---|---|
-| Default | mlkem768x25519 (post-quantum hybrid), curve25519, ECDH NIST P-256/384/521, DH group 14–18 and group-exchange with SHA-2 KEX; Ed25519, ECDSA, RSA-SHA2 keys; ChaCha20-Poly1305, AES-GCM, AES-CTR; HMAC-SHA2 (incl. ETM) | Always on |
+| Default | mlkem768x25519 (post-quantum hybrid), curve25519, ECDH NIST P-256/384/521, DH group 14–18 and group-exchange with SHA-2 KEX; ML-DSA-44 + Ed25519 (post-quantum hybrid), Ed25519, ECDSA, RSA-SHA2 keys; ChaCha20-Poly1305, AES-GCM, AES-CTR; HMAC-SHA2 (incl. ETM) | Always on |
 | Legacy (opt-in per session) | DH group 14, group 1 and group-exchange with SHA-1; `ssh-rsa` SHA-1 signatures; AES-CBC; HMAC-SHA1 (incl. ETM) | Off by default; never a global setting; ⚠ on the tab |
 | Never | SSH-1, DSA, DES/3DES, RC4 | Not implemented |
 
