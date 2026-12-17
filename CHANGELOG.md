@@ -16,6 +16,8 @@ All notable changes are listed here. The format follows
   `known_hosts`, the key type recorded there is still used, so upgrading a server doesn't trigger
   a new-host prompt.
 - `rooste-cli` also tries `~/.ssh/id_mldsa44_ed25519`, as OpenSSH does.
+- Windows: install with `winget install RoosteSSH.RoosteSSH`. The release workflow's winget
+  manifests now match the accepted ones (schema 1.28, privacy link, product code, release date).
 
 ## [0.6.1] - 2026-12-10
 

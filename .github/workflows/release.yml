@@ -318,11 +318,24 @@ jobs:
         shell: pwsh
         run: |
           $version = "${{ steps.version.outputs.version }}"
-          $sha = (Get-FileHash (Get-ChildItem target\packages\*.msi).FullName -Algorithm SHA256).Hash
+          $msi = (Get-ChildItem target\packages\*.msi).FullName
+          $sha = (Get-FileHash $msi -Algorithm SHA256).Hash
+          $date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd")
+          # The MSI's ProductCode changes with every build; read it from the Property table.
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+          $db = $installer.GetType().InvokeMember("OpenDatabase", "InvokeMethod", $null, $installer, @($msi, 0))
+          $view = $db.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $db, @("SELECT Value FROM Property WHERE Property = 'ProductCode'"))
+          $view.GetType().InvokeMember("Execute", "InvokeMethod", $null, $view, $null) | Out-Null
+          $record = $view.GetType().InvokeMember("Fetch", "InvokeMethod", $null, $view, $null)
+          $productCode = $record.GetType().InvokeMember("StringData", "GetProperty", $null, $record, 1)
+          $view.GetType().InvokeMember("Close", "InvokeMethod", $null, $view, $null) | Out-Null
+          if ($productCode -notmatch '^\{[0-9A-F-]{36}\}$') { throw "unexpected ProductCode '$productCode'" }
           New-Item -ItemType Directory target\winget | Out-Null
           foreach ($file in Get-ChildItem packaging\winget\*.yaml) {
-            (Get-Content $file.FullName -Raw).Replace("{{VERSION}}", $version).Replace("{{MSI_SHA256}}", $sha) |
-              Set-Content -NoNewline "target\winget\$($file.Name)"
+            $text = (Get-Content $file.FullName -Raw -Encoding utf8)
+            $text = $text.Replace("{{VERSION}}", $version).Replace("{{MSI_SHA256}}", $sha)
+            $text = $text.Replace("{{RELEASE_DATE}}", $date).Replace("{{PRODUCT_CODE}}", $productCode)
+            Set-Content -NoNewline -Encoding utf8NoBOM -Path "target\winget\$($file.Name)" -Value $text
           }
           Get-Content target\winget\*.installer.yaml
       - uses: actions/upload-artifact@v7

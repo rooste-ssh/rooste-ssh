@@ -152,11 +152,11 @@ Each milestone is done only when its tests pass in CI on **both Linux and Window
   `cargo-about`. The release workflow installs the MSI and `.deb` and logs in to an SSH server with
   the installed `rooste-cli` before anything is published, then attaches every file with
   `SHA256SUMS`, and publishes the crates to crates.io. winget manifests are generated for
-  submission. The app checks GitHub for newer releases at startup (optional, in Settings).
+  submission; Rooste SSH is in winget-pkgs as `RoosteSSH.RoosteSSH` (since 0.5.1). The app checks GitHub for newer releases at startup (optional, in Settings).
 - Code signing: the plan is free signing for open-source projects from the SignPath Foundation
   (the README has the code signing policy they require); the workflow's `.pfx` step is a fallback
-  for a purchased certificate. Still to do by the maintainer: the SignPath application, the
-  winget-pkgs pull request, and a source-built manifest for Flathub.
+  for a purchased certificate. Still to do by the maintainer: the SignPath application and a
+  source-built manifest for Flathub.
 
 ### After 0.1
 

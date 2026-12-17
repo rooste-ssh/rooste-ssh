@@ -1,6 +1,7 @@
-# winget version manifest; release.yml fills in the placeholders.
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.version.1.28.0.schema.json
+
 PackageIdentifier: RoosteSSH.RoosteSSH
 PackageVersion: "{{VERSION}}"
 DefaultLocale: en-US
 ManifestType: version
-ManifestVersion: 1.6.0
+ManifestVersion: 1.28.0
