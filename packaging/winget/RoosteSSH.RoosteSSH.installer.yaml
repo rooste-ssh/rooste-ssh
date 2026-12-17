@@ -1,11 +1,22 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
+
 PackageIdentifier: RoosteSSH.RoosteSSH
 PackageVersion: "{{VERSION}}"
 InstallerType: wix
 Scope: machine
 UpgradeBehavior: install
+Commands:
+  - rooste-ssh
+  - rooste-cli
+ReleaseDate: "{{RELEASE_DATE}}"
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/rooste-ssh/rooste-ssh/releases/download/v{{VERSION}}/rooste-ssh-{{VERSION}}-x64.msi
     InstallerSha256: "{{MSI_SHA256}}"
+    ProductCode: "{{PRODUCT_CODE}}"
+    AppsAndFeaturesEntries:
+      - DisplayName: Rooste SSH
+        Publisher: Martin Vooremäe
+        UpgradeCode: '{47B656CC-8CE9-57F4-AADC-857E1148F647}'
 ManifestType: installer
-ManifestVersion: 1.6.0
+ManifestVersion: 1.28.0

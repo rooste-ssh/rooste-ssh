@@ -69,7 +69,16 @@ session manager, an SFTP file panel, port forwarding, and built-in key tools and
 
 ## Installing
 
-Download a release from the [releases page](https://github.com/rooste-ssh/rooste-ssh/releases):
+On Windows, install with [winget](https://learn.microsoft.com/windows/package-manager/winget/):
+
+```
+winget install RoosteSSH.RoosteSSH
+```
+
+`winget upgrade RoosteSSH.RoosteSSH` updates it later. New versions reach winget a few days after
+the release.
+
+Or download a release from the [releases page](https://github.com/rooste-ssh/rooste-ssh/releases):
 
 | Platform | Download | Notes |
 |---|---|---|
