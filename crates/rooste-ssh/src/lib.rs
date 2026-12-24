@@ -5,6 +5,7 @@ pub mod box_drawing;
 pub mod dialogs;
 pub mod files;
 pub mod fonts;
+pub mod icons;
 pub mod keys;
 pub mod manager;
 pub mod palette;
@@ -18,5 +19,6 @@ pub mod terminal_view;
 pub mod theme;
 pub mod tools;
 pub mod update;
+pub mod widgets;
 
 pub use app::RoosteApp;

@@ -8,7 +8,10 @@ use std::sync::{Arc, Mutex};
 
 use egui::{RichText, Ui};
 
+use crate::icons;
 use crate::picker::{PickId, PickKind, Picker};
+use crate::theme::colors;
+use crate::widgets::{self, Row};
 use rooste_sftp::{Entry, Sftp, format_size};
 use tokio::sync::mpsc;
 
@@ -373,6 +376,67 @@ enum MenuAction {
     DownloadInto(PathBuf),
 }
 
+/// How many transfers the panel lists, latest first.
+const SHOWN_TRANSFERS: usize = 4;
+const TRANSFER_HEIGHT: f32 = 46.0;
+
+/// A transfer with its progress. Returns true when the user cancels it.
+fn transfer_ui(ui: &mut Ui, transfer: &Transfer) -> bool {
+    let c = colors(ui.visuals());
+    let mut cancel = false;
+    let (icon, color) = match (&transfer.state, transfer.direction) {
+        (TransferState::Done, _) => (icons::CHECK, c.connected),
+        (TransferState::Failed(_), _) => (icons::ERROR, c.error),
+        (TransferState::Running, Direction::Download) => (icons::DOWNLOAD, c.muted),
+        (TransferState::Running, Direction::Upload) => (icons::UPLOAD, c.muted),
+    };
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.set_min_height(TRANSFER_HEIGHT - 20.0);
+        widgets::icon_label(ui, icon, color);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            match &transfer.state {
+                TransferState::Running => {
+                    cancel = widgets::icon_button_enabled(
+                        ui,
+                        true,
+                        icons::CLOSE,
+                        "Cancel transfer",
+                        "Cancel",
+                    )
+                    .clicked();
+                    let fraction = if transfer.total == 0 {
+                        0.0
+                    } else {
+                        transfer.done as f32 / transfer.total as f32
+                    };
+                    ui.weak(format!("{:.0} %", fraction * 100.0));
+                    ui.add(
+                        egui::ProgressBar::new(fraction)
+                            .desired_width(80.0)
+                            .desired_height(4.0)
+                            .fill(c.accent),
+                    );
+                }
+                TransferState::Done => {
+                    ui.weak(match transfer.direction {
+                        Direction::Download => "Downloaded",
+                        Direction::Upload => "Uploaded",
+                    });
+                }
+                TransferState::Failed(e) => {
+                    ui.add(egui::Label::new(RichText::new(e).color(c.error)).truncate())
+                        .on_hover_text(e);
+                }
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(&transfer.name).truncate());
+            });
+        });
+    });
+    cancel
+}
+
 /// State of the file panel in a tab.
 #[derive(Debug)]
 pub struct FilesPanel {
@@ -595,7 +659,10 @@ impl FilesPanel {
 
     pub fn ui(&mut self, ui: &mut Ui) {
         if self.handle.is_none() {
-            ui.label(RichText::new("Starting SFTP…").italics());
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.weak("Opening files…");
+            });
             return;
         }
         // Files dropped onto the window are uploaded here.
@@ -626,14 +693,16 @@ impl FilesPanel {
         }
 
         ui.horizontal(|ui| {
-            if ui.button("⬆").on_hover_text("Parent folder").clicked() {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if widgets::icon_button(ui, icons::UP, "Parent folder").clicked() {
                 let parent = rooste_sftp::parent(&self.cwd);
                 self.open(&parent);
             }
-            if ui.button("⟳").on_hover_text("Refresh").clicked() {
+            if widgets::icon_button(ui, icons::REFRESH, "Refresh").clicked() {
                 let cwd = self.cwd.clone();
                 self.open(&cwd);
             }
+            ui.add_space(4.0);
             let path = ui.add(
                 egui::TextEdit::singleline(&mut self.path_input)
                     .margin(crate::theme::FIELD_MARGIN)
@@ -647,77 +716,12 @@ impl FilesPanel {
                 self.open(&target);
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("New folder").clicked() {
-                self.edit = Some(Edit::NewFolder(String::new()));
-            }
-            let selected = self.single_selected();
-            let any_selected = !self.selected.is_empty();
-            if let Some(entry) = selected.as_ref().filter(|e| e.is_dir())
-                && ui.button("Open").clicked()
-            {
-                let path = entry.path.clone();
-                self.open(&path);
-            }
-            if ui
-                .add_enabled(any_selected, egui::Button::new("Download"))
-                .on_hover_text("Download to the download folder")
-                .clicked()
-            {
-                let dir = self.download_dir.clone();
-                self.download_selected_into(&dir);
-            }
-            if ui
-                .add_enabled(
-                    any_selected && !self.picker.is_busy(),
-                    egui::Button::new("Download to…"),
-                )
-                .on_hover_text("Choose a folder to download to")
-                .clicked()
-            {
-                self.download_selected_to(ui.ctx());
-            }
-            let idle = !self.picker.is_busy();
-            let start = self.download_dir.display().to_string();
-            if ui
-                .add_enabled(idle, egui::Button::new("Upload…"))
-                .on_hover_text("Choose files to upload here")
-                .clicked()
-            {
-                self.picker
-                    .open(ui.ctx(), PickId::UploadFiles, PickKind::OpenFiles, &start);
-            }
-            if ui
-                .add_enabled(idle, egui::Button::new("Upload folder…"))
-                .on_hover_text("Choose a folder to upload here, with everything in it")
-                .clicked()
-            {
-                self.picker
-                    .open(ui.ctx(), PickId::UploadFolder, PickKind::Folder, &start);
-            }
-            if ui
-                .add_enabled(selected.is_some(), egui::Button::new("Rename"))
-                .clicked()
-                && let Some(entry) = &selected
-            {
-                self.edit = Some(Edit::Rename {
-                    from: entry.path.clone(),
-                    name: entry.name.clone(),
-                });
-            }
-            if ui
-                .add_enabled(selected.is_some(), egui::Button::new("Delete"))
-                .clicked()
-                && let Some(entry) = selected
-            {
-                self.edit = Some(Edit::Delete(entry));
-            }
-        });
+        self.toolbar(ui);
         self.edit_ui(ui);
         if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
+            widgets::error_message(ui, error);
         }
-        ui.separator();
+        ui.add_space(2.0);
 
         let mut open = None;
         let mut download = None;
@@ -727,22 +731,31 @@ impl FilesPanel {
             .recent_dir
             .clone()
             .filter(|dir| *dir != self.download_dir);
+        // Keep room below for the hint and the latest transfers.
+        let transfers = self.transfers.len().min(SHOWN_TRANSFERS) as f32;
+        let below = 40.0 + transfers * TRANSFER_HEIGHT;
         egui::ScrollArea::vertical()
-            .max_height((ui.available_height() - 90.0).max(80.0))
-            .auto_shrink([false, true])
+            .max_height((ui.available_height() - below).max(80.0))
+            .auto_shrink(false)
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
                 if self.entries.is_empty() {
-                    ui.weak("Empty folder");
+                    ui.weak("This folder is empty. Drop files here to upload them.");
                 }
                 for (index, entry) in self.entries.iter().enumerate() {
-                    let icon = if entry.is_dir() { "📁" } else { "📄" };
                     let selected = self.selected.contains(&entry.path);
-                    let label = if entry.is_dir() {
-                        format!("{icon} {}", entry.name)
+                    let c = colors(ui.visuals());
+                    let row = if entry.is_dir() {
+                        Row::new(icons::FOLDER, c.accent, &*entry.name)
                     } else {
-                        format!("{icon} {}  ({})", entry.name, format_size(entry.size))
+                        let size = format_size(entry.size);
+                        Row {
+                            label: format!("{}, {size}", entry.name),
+                            detail: size,
+                            ..Row::new(icons::FILE, c.muted, &*entry.name)
+                        }
                     };
-                    let response = ui.selectable_label(selected, label);
+                    let response = Row { selected, ..row }.show(ui);
                     if response.clicked() {
                         clicked = Some((index, ui.input(|i| i.modifiers)));
                     }
@@ -807,47 +820,126 @@ impl FilesPanel {
             None => {}
         }
 
-        ui.separator();
-        ui.weak(format!(
-            "Drop files or folders here to upload. Ctrl- or Shift-click to select several. Downloads go to {}.",
-            self.download_dir.display()
-        ));
         let mut cancel = None;
-        for transfer in self.transfers.iter().rev().take(5) {
-            ui.horizontal(|ui| {
-                let arrow = match transfer.direction {
-                    Direction::Download => "⬇",
-                    Direction::Upload => "⬆",
-                };
-                ui.label(format!("{arrow} {}", transfer.name));
-                match &transfer.state {
-                    TransferState::Running => {
-                        let fraction = if transfer.total == 0 {
-                            0.0
-                        } else {
-                            transfer.done as f32 / transfer.total as f32
-                        };
-                        ui.add(
-                            egui::ProgressBar::new(fraction)
-                                .desired_width(100.0)
-                                .show_percentage(),
-                        );
-                        if ui.small_button("×").on_hover_text("Cancel").clicked() {
-                            cancel = Some(transfer.id);
-                        }
-                    }
-                    TransferState::Done => {
-                        ui.weak("done");
-                    }
-                    TransferState::Failed(e) => {
-                        ui.colored_label(ui.visuals().error_fg_color, e);
-                    }
-                }
-            });
+        for transfer in self.transfers.iter().rev().take(SHOWN_TRANSFERS) {
+            if transfer_ui(ui, transfer) {
+                cancel = Some(transfer.id);
+            }
         }
+        ui.separator();
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "Drop files here to upload. Downloads go to {}",
+                    self.download_dir.display()
+                ))
+                .small()
+                .weak(),
+            )
+            .truncate(),
+        );
         if let (Some(id), Some(handle)) = (cancel, &self.handle) {
             handle.cancel(id);
         }
+    }
+
+    /// The actions on the folder and the selected entries.
+    fn toolbar(&mut self, ui: &mut Ui) {
+        let selected = self.single_selected();
+        let any_selected = !self.selected.is_empty();
+        let idle = !self.picker.is_busy();
+        let start = self.download_dir.display().to_string();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let button = widgets::icon_button_enabled;
+            if button(
+                ui,
+                idle,
+                icons::UPLOAD,
+                "Upload…",
+                "Upload files to this folder",
+            )
+            .clicked()
+            {
+                self.picker
+                    .open(ui.ctx(), PickId::UploadFiles, PickKind::OpenFiles, &start);
+            }
+            if button(
+                ui,
+                idle,
+                icons::UPLOAD_FOLDER,
+                "Upload folder…",
+                "Upload a folder, with everything in it",
+            )
+            .clicked()
+            {
+                self.picker
+                    .open(ui.ctx(), PickId::UploadFolder, PickKind::Folder, &start);
+            }
+            if widgets::icon_button(ui, icons::NEW_FOLDER, "New folder").clicked() {
+                self.edit = Some(Edit::NewFolder(String::new()));
+            }
+            ui.separator();
+            if let Some(entry) = selected.as_ref().filter(|e| e.is_dir())
+                && widgets::icon_button(ui, icons::FOLDER_OPEN, "Open").clicked()
+            {
+                self.open(&entry.path);
+            }
+            if button(
+                ui,
+                any_selected,
+                icons::DOWNLOAD,
+                "Download",
+                "Download the selection to the download folder",
+            )
+            .clicked()
+            {
+                let dir = self.download_dir.clone();
+                self.download_selected_into(&dir);
+            }
+            if button(
+                ui,
+                any_selected && idle,
+                icons::DOWNLOAD_TO,
+                "Download to…",
+                "Download the selection to another folder",
+            )
+            .clicked()
+            {
+                self.download_selected_to(ui.ctx());
+            }
+            if button(
+                ui,
+                selected.is_some(),
+                icons::RENAME,
+                "Rename",
+                "Rename the selected file or folder",
+            )
+            .clicked()
+                && let Some(entry) = &selected
+            {
+                self.edit = Some(Edit::Rename {
+                    from: entry.path.clone(),
+                    name: entry.name.clone(),
+                });
+            }
+            if button(
+                ui,
+                selected.is_some(),
+                icons::DELETE,
+                "Delete",
+                "Delete the selected file or folder",
+            )
+            .clicked()
+                && let Some(entry) = &selected
+            {
+                self.edit = Some(Edit::Delete(entry.clone()));
+            }
+            if self.selected.len() > 1 {
+                ui.add_space(6.0);
+                ui.weak(format!("{} selected", self.selected.len()));
+            }
+        });
     }
 
     /// The selected entries, in listing order.
@@ -877,7 +969,8 @@ impl FilesPanel {
             Edit::NewFolder(name) => {
                 ui.add(
                     egui::TextEdit::singleline(name)
-                        .hint_text("folder name")
+                        .margin(crate::theme::FIELD_MARGIN)
+                        .hint_text("Folder name")
                         .desired_width(140.0),
                 )
                 .widget_info(|| {
@@ -895,10 +988,12 @@ impl FilesPanel {
                 }
             }
             Edit::Rename { from, name } => {
-                ui.add(egui::TextEdit::singleline(name).desired_width(140.0))
-                    .widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::Role::TextInput, true, "New name")
-                    });
+                ui.add(
+                    egui::TextEdit::singleline(name)
+                        .margin(crate::theme::FIELD_MARGIN)
+                        .desired_width(140.0),
+                )
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "New name"));
                 if crate::theme::primary_button(ui, "Rename").clicked() && !name.trim().is_empty() {
                     command = Some(FilesCommand::Rename {
                         from: from.clone(),

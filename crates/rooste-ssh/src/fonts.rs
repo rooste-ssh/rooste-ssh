@@ -1,6 +1,7 @@
-//! Fallback fonts from the operating system for characters egui's bundled
-//! fonts lack (CJK, many symbols). Only the first available font of each
-//! group is loaded, since CJK fonts are large.
+//! The interface font (IBM Plex Sans), the icon font, and fallback fonts from
+//! the operating system for characters the bundled fonts lack (CJK, many
+//! symbols). Only the first available fallback of each group is loaded,
+//! since CJK fonts are large.
 
 use std::sync::Arc;
 
@@ -68,10 +69,60 @@ pub fn with_system_fallbacks(mut fonts: FontDefinitions) -> (FontDefinitions, Ve
     (fonts, used)
 }
 
-/// Install system fallbacks into an egui context.
+/// The semibold interface font, for headings.
+pub fn semibold() -> FontFamily {
+    FontFamily::Name("semibold".into())
+}
+
+/// egui's fonts with IBM Plex Sans first for the interface, plus families for
+/// headings and icons. The terminal keeps egui's monospace font.
+fn bundled() -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+    let mut add = |name: &str, bytes: &'static [u8]| {
+        fonts
+            .font_data
+            .insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
+    };
+    add(
+        "plex",
+        include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf"),
+    );
+    add(
+        "plex-semibold",
+        include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf"),
+    );
+    add(
+        "phosphor",
+        include_bytes!("../assets/fonts/phosphor-subset.ttf"),
+    );
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "plex".to_owned());
+    fonts
+        .families
+        .insert(crate::icons::family(), vec!["phosphor".to_owned()]);
+    fonts
+}
+
+/// Install the app's fonts and the system fallbacks into an egui context.
 pub fn install(ctx: &egui::Context) {
-    let (fonts, _) = with_system_fallbacks(FontDefinitions::default());
+    let (mut fonts, _) = with_system_fallbacks(bundled());
+    // Headings fall back to the same fonts as the rest of the interface.
+    let mut headings = vec!["plex-semibold".to_owned()];
+    headings.extend(fonts.families[&FontFamily::Proportional].iter().cloned());
+    fonts.families.insert(semibold(), headings);
     ctx.set_fonts(fonts);
+}
+
+/// Install the fonts unless that has been done. Call before drawing text:
+/// egui panics on a font family it doesn't know.
+pub fn ensure_installed(ctx: &egui::Context) {
+    let icons = crate::icons::family();
+    if !ctx.fonts(|fonts| fonts.definitions().families.contains_key(&icons)) {
+        install(ctx);
+    }
 }
 
 #[cfg(test)]
@@ -87,5 +138,12 @@ mod tests {
         assert_eq!(&mono[..bundled.len()], &bundled[..]);
         assert_eq!(mono.len(), bundled.len() + used.len());
         assert!(used.len() <= GROUPS.len());
+    }
+
+    #[test]
+    fn terminal_fonts_have_no_interface_icons() {
+        let fonts = bundled();
+        assert!(!fonts.families[&FontFamily::Monospace].contains(&"phosphor".to_owned()));
+        assert!(!fonts.families[&FontFamily::Proportional].contains(&"phosphor".to_owned()));
     }
 }

@@ -18,6 +18,24 @@ All notable changes are listed here. The format follows
 - `rooste-cli` also tries `~/.ssh/id_mldsa44_ed25519`, as OpenSSH does.
 - Windows: install with `winget install RoosteSSH.RoosteSSH`. The release workflow's winget
   manifests now match the accepted ones (schema 1.28, privacy link, product code, release date).
+- The menu bar has buttons for the session list, files and splits, and a field that opens the
+  command palette. A **+** after the tabs opens a new connection.
+- The session list shows which sessions are connected.
+- The command palette: choose with the arrow keys, and see shortcuts next to commands.
+
+### Changed
+
+- A new look in both themes: a new interface font (IBM Plex Sans) and icons, calmer colors taken
+  from the app icon, and one accent color that marks the focused tab, the main button and the
+  terminal's cursor. The terminal's background and blues changed slightly to match.
+- The session editor is split into Connection, Login, Tunnels and forwarding, and Extras.
+  Settings are grouped.
+- The file panel lists sizes in a column and has a compact toolbar with icons.
+- Tabs show their state (connected, connecting, ended) with a mark before the name.
+
+### Fixed
+
+- Screen readers: the key type and tunnel type lists have names.
 
 ## [0.6.1] - 2026-12-10
 

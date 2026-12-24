@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use rooste_core::{Config, MemoryStore, Profile, Theme};
 use rooste_protocols::ssh::known_hosts;
 use rooste_ssh::RoosteApp;
@@ -137,9 +137,12 @@ fn wait_for(harness: &mut Harness<'_, RoosteApp>, what: &str, done: impl Fn(&Roo
 /// The last widget with `label`: dialogs are drawn after (and on top of)
 /// the window, which may have widgets with the same label.
 fn last<'a>(harness: &'a Harness<'_, RoosteApp>, label: &'a str) -> egui_kittest::Node<'a> {
+    // A tooltip repeats the label of the button it belongs to, as plain text.
+    let is_text = |node: &egui_kittest::Node<'_>| node.accesskit_node().role() == egui::Role::Label;
     harness
         .query_all_by_label(label)
-        .last()
+        .rfind(|node| !is_text(node))
+        .or_else(|| harness.query_all_by_label(label).last())
         .unwrap_or_else(|| panic!("no widget labeled {label:?}"))
 }
 
@@ -287,7 +290,7 @@ fn rejected_host_key_fails_the_connection() {
 fn create_a_profile_in_the_editor() {
     let f = Fixture::new();
     let mut harness = harness(f.app(Config::default()));
-    harness.get_by_label("➕").click();
+    harness.get_by_label("Add session").click();
     settle(&mut harness);
     harness.get_by_label("New session");
 
@@ -302,7 +305,7 @@ fn create_a_profile_in_the_editor() {
     settle(&mut harness);
 
     assert!(harness.state().dialog.is_none());
-    harness.get_by_label("📁 Work");
+    harness.get_by_label("Work");
     harness.get_by_label("My server");
     let saved = f.saved_config();
     assert_eq!(saved.profiles.len(), 1);
@@ -325,10 +328,11 @@ fn browse_buttons_fill_key_file_fields() {
     click(&mut harness, "Browse…");
     assert_eq!(harness.state().quick.key_file, key.display().to_string());
 
-    harness.get_by_label("➕").click();
+    harness.get_by_label("Add session").click();
     settle(&mut harness);
     type_into(&mut harness, "Name", "Browsed");
     type_into(&mut harness, "Host", "server.example.com");
+    click(&mut harness, "Login");
     click(&mut harness, "Browse…");
     harness.get_by_label("Save").click();
     settle(&mut harness);
@@ -362,9 +366,9 @@ fn right_click_in_the_session_list() {
     click(&mut harness, "Cancel");
 
     // A folder offers a new session inside it.
-    harness.get_by_label("📁 Prod").hover();
+    harness.get_by_label("Prod").hover();
     settle(&mut harness);
-    harness.get_by_label("📁 Prod").click_secondary();
+    harness.get_by_label("Prod").click_secondary();
     settle(&mut harness);
     click(&mut harness, "New session in this folder…");
     let Some(Dialog::EditProfile(editor)) = &harness.state().dialog else {
@@ -488,8 +492,7 @@ fn settings_are_saved_and_applied() {
     let mut harness = harness(f.app(Config::default()));
     open_menu_item(&mut harness, "Session", "Settings…");
     assert!(matches!(harness.state().dialog, Some(Dialog::Settings(_))));
-    harness.get_by_label("Light").click();
-    settle(&mut harness);
+    click(&mut harness, "Light");
     harness.get_by_label("Copy text when selected").click();
     settle(&mut harness);
     harness.get_by_label("Save").click();
@@ -861,7 +864,12 @@ fn sessions_are_logged_as_plain_text() {
         .path
         .clone();
     assert!(auto_log.starts_with(&logs));
-    assert!(first_tab(harness.state()).unwrap().title().contains('⏺'));
+    assert!(
+        first_tab(harness.state())
+            .unwrap()
+            .title()
+            .contains("logging")
+    );
 
     harness.event(egui::Event::Text("hello log".into()));
     harness.key_press(egui::Key::Enter);
@@ -905,7 +913,12 @@ fn sessions_can_be_recorded_for_playback() {
     harness.state_mut().picker.fake_answer = Some(cast.clone());
     open_menu_item(&mut harness, "Tab", "Record session…");
     settle(&mut harness);
-    assert!(first_tab(harness.state()).unwrap().title().contains('🔘'));
+    assert!(
+        first_tab(harness.state())
+            .unwrap()
+            .title()
+            .contains("recording")
+    );
     harness.event(egui::Event::Text("on tape".into()));
     harness.key_press(egui::Key::Enter);
     let read = || std::fs::read_to_string(&cast).unwrap_or_default();
@@ -1282,7 +1295,12 @@ fn legacy_only_server_offers_a_retry_with_legacy_algorithms() {
     wait_for(&mut harness, "connected with legacy", |app| {
         connected_count(app) == 1
     });
-    assert!(first_tab(harness.state()).unwrap().title().contains('⚠'));
+    assert!(
+        first_tab(harness.state())
+            .unwrap()
+            .title()
+            .contains("legacy")
+    );
     assert!(
         f.saved_config().profile(&id).unwrap().allow_legacy,
         "saved on the profile"
@@ -1380,9 +1398,10 @@ fn jump_host_and_agent_forwarding() {
 fn tunnel_editor_validates() {
     let f = Fixture::new();
     let mut harness = harness(f.app(Config::default()));
-    harness.get_by_label("➕").click();
+    harness.get_by_label("Add session").click();
     settle(&mut harness);
     type_into(&mut harness, "Host", "h.example.com");
+    click(&mut harness, "Tunnels and forwarding");
     harness.get_by_label("Add tunnel").click();
     settle(&mut harness);
     type_into(&mut harness, "Listen", "8080");
@@ -1551,7 +1570,7 @@ fn file_panel_browse_transfer_and_manage() {
     });
 
     // Select a file and download it with the toolbar button.
-    click(&mut harness, "📄 notes.txt  (12 B)");
+    click(&mut harness, "notes.txt, 12 B");
     click(&mut harness, "Download");
     // The file appears before its contents are written; wait for all of it.
     wait_for(&mut harness, "download", |_| {
@@ -1559,13 +1578,13 @@ fn file_panel_browse_transfer_and_manage() {
     });
 
     // Open a folder.
-    click(&mut harness, "📁 logs");
+    click(&mut harness, "logs");
     click(&mut harness, "Open");
     settle(&mut harness);
     wait_for(&mut harness, "logs folder", |app| {
         files_entries(app) == ["app.log"]
     });
-    click(&mut harness, "⬆");
+    click(&mut harness, "Parent folder");
     wait_for(&mut harness, "back up", |app| files_entries(app).len() == 2);
 
     // Upload by dropping a file onto the window.
@@ -1592,7 +1611,7 @@ fn file_panel_browse_transfer_and_manage() {
         root.join("made-here").is_dir() && files_entries(app).contains(&"made-here".to_owned())
     });
 
-    click(&mut harness, "📄 upload.txt  (9 B)");
+    click(&mut harness, "upload.txt, 9 B");
     click(&mut harness, "Rename");
     type_into(&mut harness, "New name", "-2");
     click(&mut harness, "Rename");
@@ -1601,7 +1620,7 @@ fn file_panel_browse_transfer_and_manage() {
             && files_entries(app).contains(&"upload.txt-2".to_owned())
     });
 
-    click(&mut harness, "📄 upload.txt-2  (9 B)");
+    click(&mut harness, "upload.txt-2, 9 B");
     click(&mut harness, "Delete");
     harness.get_by_label("Delete upload.txt-2?");
     click(&mut harness, "Delete");
@@ -1640,7 +1659,7 @@ fn file_panel_downloads_folders_and_selections_to_a_chosen_folder() {
     wait_for(&mut harness, "listing", |app| files_entries(app).len() == 4);
 
     // A folder downloads with everything in it.
-    click(&mut harness, "📁 logs");
+    click(&mut harness, "logs");
     click(&mut harness, "Download");
     wait_for(&mut harness, "folder download", |_| {
         std::fs::read_to_string(downloads.join("logs").join("old").join("1.log"))
@@ -1650,8 +1669,8 @@ fn file_panel_downloads_folders_and_selections_to_a_chosen_folder() {
     });
 
     // Ctrl-click adds to the selection; "Download to…" asks for a folder.
-    click(&mut harness, "📄 a.txt  (3 B)");
-    last(&harness, "📄 c.txt  (3 B)").click_modifiers(egui::Modifiers::COMMAND);
+    click(&mut harness, "a.txt, 3 B");
+    last(&harness, "c.txt, 3 B").click_modifiers(egui::Modifiers::COMMAND);
     settle(&mut harness);
     assert_eq!(files_panel(harness.state_mut()).selected.len(), 2);
     files_panel(harness.state_mut()).picker.fake_answer = Some(chosen.clone());
@@ -1668,13 +1687,13 @@ fn file_panel_downloads_folders_and_selections_to_a_chosen_folder() {
     );
 
     // Shift-click selects a range; the remembered folder is in the menu.
-    click(&mut harness, "📄 a.txt  (3 B)");
-    last(&harness, "📄 c.txt  (3 B)").click_modifiers(egui::Modifiers::SHIFT);
+    click(&mut harness, "a.txt, 3 B");
+    last(&harness, "c.txt, 3 B").click_modifiers(egui::Modifiers::SHIFT);
     settle(&mut harness);
     assert_eq!(files_panel(harness.state_mut()).selected.len(), 3);
-    last(&harness, "📄 b.txt  (3 B)").hover();
+    last(&harness, "b.txt, 3 B").hover();
     settle(&mut harness);
-    last(&harness, "📄 b.txt  (3 B)").click_secondary();
+    last(&harness, "b.txt, 3 B").click_secondary();
     settle(&mut harness);
     last(&harness, "Download to chosen").click();
     settle(&mut harness);
@@ -1909,7 +1928,7 @@ fn raw_tcp_session_echoes() {
 fn serial_profile_editor() {
     let f = Fixture::new();
     let mut harness = harness(f.app(Config::default()));
-    click(&mut harness, "➕");
+    click(&mut harness, "Add session");
     let Some(Dialog::EditProfile(editor)) = &mut harness.state_mut().dialog else {
         panic!("editor not open");
     };
@@ -1964,11 +1983,34 @@ fn missing_serial_port_fails_clearly() {
 /// fonts have shows up as an empty box elsewhere.
 #[test]
 fn icons_are_in_the_bundled_fonts() {
-    let mut harness = Harness::new_ui(|_ui| {});
+    let mut harness = Harness::new_ui(|ui| rooste_ssh::fonts::ensure_installed(ui.ctx()));
     harness.step();
-    let font = egui::FontId::proportional(14.0);
-    for icon in "×⏷⏺🔘⬆⬇⟳➕−📁📄⚠📢✔✖".chars() {
+    harness.step();
+    let font = rooste_ssh::icons::font(16.0);
+    for &icon in rooste_ssh::icons::ALL {
         let found = harness.ctx.fonts_mut(|fonts| fonts.has_glyph(&font, icon));
-        assert!(found, "{icon} (U+{:04X}) has no glyph", icon as u32);
+        assert!(found, "U+{:04X} has no glyph", icon as u32);
     }
+}
+
+/// The arrow keys move through the command palette; Enter runs the choice.
+#[test]
+fn command_palette_arrow_keys() {
+    let f = Fixture::new();
+    let mut harness = harness(f.app(Config::default()));
+    open_menu_item(&mut harness, "View", "Command palette…");
+    harness.get_by_label("Command").type_text("import");
+    settle(&mut harness);
+    harness.key_press(egui::Key::ArrowDown);
+    settle(&mut harness);
+    harness.key_press(egui::Key::ArrowUp);
+    settle(&mut harness);
+    harness.key_press(egui::Key::ArrowUp);
+    settle(&mut harness);
+    // Up from the first of the two wraps around to the last.
+    harness.key_press(egui::Key::Enter);
+    settle(&mut harness);
+    assert!(harness.state().dialog.is_none());
+    let notice = harness.state().notice.as_ref().expect("the import reports");
+    assert!(notice.text.contains("ssh/config"), "{}", notice.text);
 }

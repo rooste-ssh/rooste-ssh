@@ -194,13 +194,26 @@ fn render_dialogs() {
     };
     let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/screenshots");
     std::fs::create_dir_all(&out).unwrap();
-    let shots: [(&str, &[&str]); 6] = [
+    let shots: [(&str, &[&str]); 11] = [
         ("welcome", &[]),
         ("update-banner", &[]),
         ("welcome-light", &[]),
         ("profile-editor", &["Session", "New session…"]),
         ("settings", &["Session", "Settings…"]),
         ("key-generator", &["Tools", "Key generator…"]),
+        ("profile-login", &["Session", "New session…", "Login"]),
+        (
+            "profile-network",
+            &[
+                "Session",
+                "New session…",
+                "Tunnels and forwarding",
+                "Add tunnel",
+            ],
+        ),
+        ("profile-editor-light", &["Session", "New session…"]),
+        ("settings-light", &["Session", "Settings…"]),
+        ("palette", &["View", "Command palette…"]),
     ];
     for (name, clicks) in shots {
         let mut config = config.clone();
@@ -662,13 +675,16 @@ fn render_readme() {
                 .find("HTTP/1.1", rooste_terminal::SearchDirection::Up),
         );
     });
-    shot("editor", Theme::Dark, 960.0, &|harness| {
+    shot("editor", Theme::Dark, 720.0, &|harness| {
         harness.get_by_label("web-2").hover();
         harness.step();
         harness.get_by_label("web-2").click_secondary();
         harness.step();
         harness.step();
         harness.get_by_label("Edit…").click();
+        harness.step();
+        harness.step();
+        harness.get_by_label("Tunnels and forwarding").click();
         harness.step();
     });
     shot("palette", Theme::Dark, 720.0, &|harness| {

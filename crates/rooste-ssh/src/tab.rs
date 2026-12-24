@@ -14,6 +14,7 @@ use rooste_tmux::{
 use tokio::sync::oneshot;
 
 use crate::files::FilesPanel;
+use crate::icons;
 use crate::scripting::ScriptEvent;
 use crate::session::{
     ConnectRequest, Failure, PromptKind, Session, SessionCommand, SessionEvent, SessionSender,
@@ -21,6 +22,7 @@ use crate::session::{
 };
 use crate::terminal_view::TerminalView;
 use crate::theme;
+use crate::widgets;
 
 /// Reconnect attempts before giving up.
 const MAX_RECONNECTS: u32 = 10;
@@ -489,9 +491,11 @@ impl SessionTab {
             .inner_margin(egui::Margin::symmetric(8, 4))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    let muted = theme::colors(ui.visuals()).muted;
                     let edit = ui.add(
                         egui::TextEdit::singleline(&mut find.query)
                             .margin(crate::theme::FIELD_MARGIN)
+                            .prefix(icons::text(icons::SEARCH, 15.0).color(muted))
                             .hint_text("Find")
                             .desired_width(240.0),
                     );
@@ -524,24 +528,18 @@ impl SessionTab {
                     if (edit.has_focus() || edit.lost_focus()) && escape {
                         close = true;
                     }
-                    if ui
-                        .button("⬆")
-                        .on_hover_text("Previous match (Enter)")
-                        .clicked()
-                    {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let button = widgets::icon_button;
+                    if button(ui, icons::UP, "Previous match (Enter)").clicked() {
                         search = Some((SearchDirection::Up, false));
                     }
-                    if ui
-                        .button("⬇")
-                        .on_hover_text("Next match (Shift+Enter)")
-                        .clicked()
-                    {
+                    if button(ui, icons::DOWN, "Next match (Shift+Enter)").clicked() {
                         search = Some((SearchDirection::Down, false));
                     }
                     if find.found == Some(false) {
                         ui.colored_label(ui.visuals().error_fg_color, "Not found");
                     }
-                    if ui.button("×").on_hover_text("Close (Esc)").clicked() {
+                    if button(ui, icons::CLOSE, "Close search (Esc)").clicked() {
                         close = true;
                     }
                 });
@@ -588,34 +586,44 @@ impl SessionTab {
         }
     }
 
-    /// Title for the tab bar.
+    /// What the tab bar shows next to the name: an icon and its meaning.
+    pub fn badges(&self) -> Vec<(char, &'static str)> {
+        let paused = matches!(self.tmux_role, TmuxRole::Pane { paused: true, .. });
+        [
+            (
+                self.request.allow_legacy,
+                icons::WARNING,
+                "legacy algorithms allowed",
+            ),
+            (self.broadcast, icons::BROADCAST, "broadcasting input"),
+            (self.log.is_some(), icons::LOGGING, "logging"),
+            (self.recording.is_some(), icons::RECORDING, "recording"),
+            (paused, icons::PAUSE, "paused"),
+        ]
+        .into_iter()
+        .filter(|(shown, ..)| *shown)
+        .map(|(_, icon, meaning)| (icon, meaning))
+        .collect()
+    }
+
+    /// The tab's name and state in words, for screen readers.
     pub fn title(&self) -> String {
-        let marker = match self.state {
-            TabState::Connecting(_) | TabState::Reconnecting { .. } => "… ",
-            TabState::Connected => "",
-            // Shown as a red dot by the tab bar (see `has_ended`).
-            TabState::Closed(_) | TabState::Failed(_) => "",
+        let state = match self.state {
+            TabState::Connecting(_) => Some("connecting"),
+            TabState::Reconnecting { .. } => Some("reconnecting"),
+            TabState::Connected => None,
+            TabState::Closed(_) => Some("closed"),
+            TabState::Failed(_) => Some("failed"),
         };
-        let legacy = if self.request.allow_legacy {
-            "⚠ "
-        } else {
-            ""
-        };
-        let broadcast = if self.broadcast { "📢 " } else { "" };
-        let logging = if self.log.is_some() { "⏺ " } else { "" };
-        let recording = if self.recording.is_some() {
-            "🔘 "
-        } else {
-            ""
-        };
-        let paused = match &self.tmux_role {
-            TmuxRole::Pane { paused: true, .. } => "⏸ ",
-            _ => "",
-        };
-        format!(
-            "{marker}{legacy}{broadcast}{logging}{recording}{paused}{}",
-            self.name
-        )
+        let mut title = self.name.clone();
+        for part in state
+            .into_iter()
+            .chain(self.badges().into_iter().map(|(_, meaning)| meaning))
+        {
+            title.push_str(", ");
+            title.push_str(part);
+        }
+        title
     }
 
     /// The session failed or closed.
@@ -1108,7 +1116,7 @@ impl SessionTab {
                     {
                         force_quit = true;
                     }
-                    ui.checkbox(show_log, "Protocol log");
+                    widgets::checkbox(ui, show_log, "Protocol log");
                 });
                 ui.horizontal(|ui| {
                     ui.label("Command:");
@@ -1173,9 +1181,11 @@ impl SessionTab {
             .inner_margin(egui::Margin::symmetric(8, 4))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    let warning = ui.visuals().warn_fg_color;
+                    widgets::icon_label(ui, icons::PAUSE, warning);
                     ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        "⏸ Output in this tmux pane was paused by flow control.",
+                        warning,
+                        "Output in this tmux pane was paused by flow control.",
                     );
                     if crate::theme::primary_button(ui, "Resume output").clicked() {
                         resume = true;
@@ -1196,16 +1206,20 @@ impl SessionTab {
             // The status on its own line, wrapped (errors can be long), with
             // any buttons below it.
             egui::Frame::NONE
-                .inner_margin(egui::Margin::symmetric(8, 6))
+                .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     let status = self.status_text();
-                    let text = match self.state {
-                        TabState::Failed(_) => {
-                            RichText::new(status).color(ui.visuals().error_fg_color)
+                    let c = theme::colors(ui.visuals());
+                    match self.state {
+                        TabState::Failed(_) => widgets::error_message(ui, &status),
+                        TabState::Closed(_) => widgets::message(ui, icons::INFO, c.muted, &status),
+                        _ => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.add(egui::Label::new(status).wrap());
+                            });
                         }
-                        _ => RichText::new(status).italics(),
-                    };
-                    ui.add(egui::Label::new(text).wrap());
+                    }
                     ui.horizontal(|ui| match self.state {
                         TabState::Reconnecting { .. } => {
                             if ui.button("Cancel").clicked() {
@@ -1220,7 +1234,7 @@ impl SessionTab {
                             }
                         }
                         TabState::Closed(_) | TabState::Failed(_) => {
-                            if ui.button("Reconnect").clicked() {
+                            if theme::primary_button(ui, "Reconnect").clicked() {
                                 self.reconnect();
                             }
                             if self.failure.as_ref().is_some_and(|f| f.legacy_hint)
@@ -1244,24 +1258,23 @@ impl SessionTab {
                 });
         }
         if !self.tunnels.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                for tunnel in &self.tunnels {
-                    match &tunnel.result {
-                        Ok(detail) => {
-                            ui.label(RichText::new(format!("✔ {}", tunnel.description)).small())
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(10, 4))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let c = theme::colors(ui.visuals());
+                        for tunnel in &self.tunnels {
+                            let (icon, color, text, detail) = match &tunnel.result {
+                                Ok(detail) => (icons::CHECK, c.connected, c.muted, detail),
+                                Err(error) => (icons::ERROR, c.error, c.error, error),
+                            };
+                            ui.label(icons::text(icon, 14.0).color(color));
+                            ui.label(RichText::new(&tunnel.description).small().color(text))
                                 .on_hover_text(detail);
+                            ui.add_space(6.0);
                         }
-                        Err(error) => {
-                            ui.label(
-                                RichText::new(format!("✖ {}", tunnel.description))
-                                    .small()
-                                    .color(ui.visuals().error_fg_color),
-                            )
-                            .on_hover_text(error);
-                        }
-                    }
-                }
-            });
+                    });
+                });
         }
         self.tmux_gateway_ui(ui);
         self.tmux_pane_banner_ui(ui);
