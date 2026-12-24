@@ -14,7 +14,7 @@ pub fn palette(theme: Theme) -> Palette {
 }
 
 /// The interface colors: slate surfaces from the app icon, rust for the one
-/// thing that matters (the focused tab, the main action, the cursor), and
+/// thing that matters (the main action, the cursor, the focused field), and
 /// verdigris, copper's rust, for live connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Colors {

@@ -137,6 +137,8 @@ struct TabBehavior {
     menu_actions: Vec<(TileId, TabMenuAction)>,
     /// Where scripts are kept, for the "Run script" menu.
     scripts_dir: Option<PathBuf>,
+    /// Some terminal has the keyboard focus.
+    terminal_focused: bool,
     /// The "New tab" button was clicked.
     new_tab: bool,
 }
@@ -267,7 +269,14 @@ impl egui_tiles::Behavior<SessionTab> for TabBehavior {
         const STATUS: f32 = 16.0;
         const BADGE: f32 = 18.0;
         const CLOSE: f32 = 22.0;
-        let color = if state.active { c.strong } else { c.muted };
+        // With a split, the tab that gets the keyboard input stands out. While
+        // no terminal has the focus (in a dialog, say), none is dimmed.
+        let elsewhere = self.terminal_focused && !focused;
+        let color = if state.active && !elsewhere {
+            c.strong
+        } else {
+            c.muted
+        };
         let font = egui::FontId::proportional(14.0);
         let mut job = egui::text::LayoutJob::simple_singleline(name, font, color);
         job.wrap = egui::text::TextWrapping::truncate_at_width(220.0);
@@ -298,14 +307,6 @@ impl egui_tiles::Behavior<SessionTab> for TabBehavior {
             let shape = tab_rect.with_min_y(tab_rect.top() + 4.0);
             if state.active {
                 painter.rect_filled(shape, corners, c.well);
-                // The line shows where the keyboard input goes: rust in the
-                // focused group, grey in the others.
-                let line = if focused { c.accent } else { c.pressed };
-                let line_rect = egui::Rect::from_min_size(
-                    egui::pos2(shape.left() + 8.0, shape.top()),
-                    egui::vec2(shape.width() - 16.0, 2.0),
-                );
-                painter.rect_filled(line_rect, 1.0, line);
             } else if tab_response.hovered() {
                 painter.rect_filled(shape.shrink2(egui::vec2(2.0, 3.0)), theme::RADIUS, c.hover);
             }
@@ -1915,6 +1916,7 @@ impl RoosteApp {
                         close_requests: Vec::new(),
                         menu_actions: Vec::new(),
                         scripts_dir: self.scripts_dir(),
+                        terminal_focused: self.tabs().any(|tab| tab.view.has_focus),
                         new_tab: false,
                     };
                     let broadcast = self.broadcast;

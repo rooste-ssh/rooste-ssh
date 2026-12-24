@@ -26,12 +26,13 @@ All notable changes are listed here. The format follows
 ### Changed
 
 - A new look in both themes: a new interface font (IBM Plex Sans) and icons, calmer colors taken
-  from the app icon, and one accent color that marks the focused tab, the main button and the
-  terminal's cursor. The terminal's background and blues changed slightly to match.
+  from the app icon, and one accent color for the main button and the terminal's cursor. The
+  terminal's background and blues changed slightly to match.
 - The session editor is split into Connection, Login, Tunnels and forwarding, and Extras.
   Settings are grouped.
 - The file panel lists sizes in a column and has a compact toolbar with icons.
-- Tabs show their state (connected, connecting, ended) with a mark before the name.
+- Tabs show their state (connected, connecting, ended) with a mark before the name. With a split,
+  the tab you are typing in has bright text and the others are dimmed.
 
 ### Fixed
 
