@@ -142,18 +142,16 @@ impl ControlParser {
 
     fn process_line(&mut self, raw: &[u8], events: &mut Vec<TmuxEvent>) -> bool {
         // Strip leading DCS `\x1bP1000p` or ST `\x1b\\` sequences if present on the same line.
+        // Inside a reply every byte counts: a captured screen has empty lines,
+        // and lines that end with an ST of their own (after a hyperlink).
         let mut slice = raw;
-        if let Some(rest) = slice.strip_prefix(b"\x1bP1000p") {
-            slice = rest;
-        }
-        if let Some(rest) = slice.strip_prefix(b"\x1b\\") {
-            slice = rest;
-        }
-        if let Some(rest) = slice.strip_suffix(b"\x1b\\") {
-            slice = rest;
-        }
-        if slice.is_empty() {
-            return false;
+        if self.active_block.is_none() {
+            slice = slice.strip_prefix(b"\x1bP1000p").unwrap_or(slice);
+            slice = slice.strip_prefix(b"\x1b\\").unwrap_or(slice);
+            slice = slice.strip_suffix(b"\x1b\\").unwrap_or(slice);
+            if slice.is_empty() {
+                return false;
+            }
         }
 
         let line_lossy = String::from_utf8_lossy(slice);
@@ -486,6 +484,16 @@ mod tests {
             }
             other => panic!("expected response, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn replies_keep_empty_lines_and_string_terminators() {
+        let mut parser = ControlParser::new();
+        let events = parser.feed(b"%begin 1 1 1\none\n\nlink\x1b\\\n\n%end 1 1 1\n");
+        let [TmuxEvent::Response(reply)] = &events[..] else {
+            panic!("expected one reply, got {events:?}");
+        };
+        assert_eq!(reply.lines, ["one", "", "link\x1b\\", ""]);
     }
 
     #[test]

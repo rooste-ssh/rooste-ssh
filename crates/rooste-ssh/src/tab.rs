@@ -9,7 +9,7 @@ use rooste_core::Settings;
 use rooste_protocols::ssh::UnknownHostKey;
 use rooste_terminal::{Palette, PlainText, SearchDirection, TermEvent, Terminal};
 use rooste_tmux::{
-    TmuxClientAction, TmuxNotification, TmuxPaneId, TmuxSessionId, TmuxWindowId, TmuxWindowSnapshot,
+    TmuxClientAction, TmuxNotification, TmuxPaneId, TmuxPaneSnapshot, TmuxWindowSnapshot,
 };
 use tokio::sync::oneshot;
 
@@ -47,26 +47,23 @@ pub enum TabState {
 pub enum TmuxRole {
     /// Standard 1:1 terminal session.
     None,
-    /// The gateway tab hosting the `tmux -CC` control connection.
+    /// The tab hosting the `tmux -CC` control connection. Its windows are in
+    /// a [`crate::tmux::TmuxView`].
     Gateway {
-        session_id: Option<TmuxSessionId>,
         session_name: String,
         protocol_log: VecDeque<String>,
         show_log: bool,
+        show_command: bool,
         custom_command: String,
+        /// The current folder in the active pane.
+        cwd: String,
     },
-    /// A native pane mapped from a remote `tmux -CC` window and pane.
+    /// A pane of a remote `tmux -CC` window.
     Pane {
-        gateway_tab_id: u64,
         sender: SessionSender,
-        session_id: TmuxSessionId,
-        session_name: String,
-        window_id: TmuxWindowId,
         pane_id: TmuxPaneId,
-        window_name: String,
         cwd: String,
         paused: bool,
-        remote_geom: (u16, u16),
     },
 }
 
@@ -96,8 +93,6 @@ pub enum TabAction {
     /// Gateway tab synced the full window/pane topology from `tmux -CC`.
     TmuxTopologySynced {
         gateway_tab_id: u64,
-        session_id: TmuxSessionId,
-        session_name: String,
         windows: Vec<TmuxWindowSnapshot>,
     },
     /// Gateway tab received decoded VT output for a child tmux pane.
@@ -315,36 +310,22 @@ impl SessionTab {
         tab
     }
 
-    /// Create a native tab representing a remote `tmux -CC` pane.
-    #[allow(clippy::too_many_arguments)]
-    pub fn open_tmux_pane(
-        runtime: &tokio::runtime::Handle,
-        ctx: &egui::Context,
-        gateway_tab_id: u64,
-        sender: SessionSender,
-        session_id: TmuxSessionId,
-        session_name: &str,
-        window_id: TmuxWindowId,
-        window_name: String,
-        pane_id: TmuxPaneId,
-        cols: u16,
-        rows: u16,
-        title: String,
-        cwd: String,
-        request: ConnectRequest,
-        profile_id: Option<String>,
+    /// The terminal of a remote `tmux -CC` pane, which talks to the server
+    /// through this (gateway) tab's connection.
+    pub(crate) fn open_tmux_pane(
+        &self,
+        name: String,
+        pane: &TmuxPaneSnapshot,
         settings: &Settings,
-    ) -> Self {
+    ) -> Option<Self> {
+        let sender = self.session_sender()?;
         let mut view = TerminalView::default();
         theme::apply_to_view(&mut view, settings);
-        const MAX_PANE_COLS: u16 = 1000;
-        const MAX_PANE_ROWS: u16 = 1000;
-        let (cols, rows) = (cols.clamp(1, MAX_PANE_COLS), rows.clamp(1, MAX_PANE_ROWS));
-        let display_name = format!("[tmux:{session_name}] {window_name} ({pane_id})");
-        Self {
+        let (cols, rows) = (pane.cols.clamp(1, 1000), pane.rows.clamp(1, 1000));
+        Some(Self {
             id: NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            name: display_name,
-            remote_title: (!title.is_empty()).then_some(title),
+            name,
+            remote_title: (!pane.title.is_empty()).then(|| pane.title.clone()),
             state: TabState::Connected,
             terminal: Terminal::with_options(
                 cols,
@@ -355,8 +336,8 @@ impl SessionTab {
             view,
             remote_size: (cols, rows),
             session: None,
-            request,
-            profile_id,
+            request: self.request.clone(),
+            profile_id: self.profile_id.clone(),
             save_password: false,
             tunnels: Vec::new(),
             broadcast: false,
@@ -371,24 +352,36 @@ impl SessionTab {
             on_connect_script: None,
             files: None,
             tmux_role: TmuxRole::Pane {
-                gateway_tab_id,
                 sender,
-                session_id,
-                session_name: session_name.to_owned(),
-                window_id,
-                pane_id,
-                window_name,
-                cwd,
+                pane_id: pane.pane_id,
+                cwd: pane.cwd.clone(),
                 paused: false,
-                remote_geom: (cols, rows),
             },
             download_dir: crate::theme::download_dir(settings),
             recent_download_dir: crate::theme::recent_download_dir(settings),
             host_key: None,
             reconnects: 0,
-            runtime: runtime.clone(),
-            ctx: ctx.clone(),
+            runtime: self.runtime.clone(),
+            ctx: self.ctx.clone(),
             actions: Vec::new(),
+        })
+    }
+
+    /// Follow the size tmux gave the pane.
+    pub(crate) fn resize_tmux_pane(&mut self, cols: u16, rows: u16) {
+        let size = (cols.clamp(1, 1000), rows.clamp(1, 1000));
+        if self.terminal.size() == size {
+            return;
+        }
+        let ppp = self.ctx.pixels_per_point();
+        let cell = self.view.cell_size(&self.ctx) * ppp;
+        self.terminal
+            .resize(size.0, size.1, cell.x as u16, cell.y as u16);
+        self.remote_size = size;
+        if let Some(recording) = &mut self.recording
+            && recording.resize(size.0, size.1).is_err()
+        {
+            self.recording = None;
         }
     }
 
@@ -835,11 +828,12 @@ impl SessionTab {
     fn ensure_gateway_role(&mut self) {
         if !matches!(self.tmux_role, TmuxRole::Gateway { .. }) {
             self.tmux_role = TmuxRole::Gateway {
-                session_id: None,
                 session_name: "tmux".to_owned(),
                 protocol_log: VecDeque::new(),
                 show_log: false,
+                show_command: false,
                 custom_command: String::new(),
+                cwd: String::new(),
             };
         }
     }
@@ -884,7 +878,7 @@ impl SessionTab {
                     }
                 }
                 SessionEvent::Files(mut handle) => {
-                    if let TmuxRole::Pane { cwd, .. } = &self.tmux_role
+                    if let TmuxRole::Gateway { cwd, .. } = &self.tmux_role
                         && !cwd.is_empty()
                     {
                         handle.home = cwd.clone();
@@ -903,24 +897,16 @@ impl SessionTab {
                     self.receive_tmux_output(&bytes);
                 }
                 SessionEvent::TmuxTopologySynced {
-                    session_id,
-                    session_name,
+                    session_name: name,
                     windows,
+                    ..
                 } => {
                     self.ensure_gateway_role();
-                    if let TmuxRole::Gateway {
-                        session_id: sid,
-                        session_name: sname,
-                        ..
-                    } = &mut self.tmux_role
-                    {
-                        *sid = Some(session_id);
-                        *sname = session_name.clone();
+                    if let TmuxRole::Gateway { session_name, .. } = &mut self.tmux_role {
+                        *session_name = name;
                     }
                     self.actions.push(TabAction::TmuxTopologySynced {
                         gateway_tab_id: self.id,
-                        session_id,
-                        session_name,
                         windows,
                     });
                 }
@@ -933,14 +919,9 @@ impl SessionTab {
                 }
                 SessionEvent::TmuxNotification(notification) => {
                     self.ensure_gateway_role();
-                    if let TmuxNotification::SessionChanged { session, ref name } = notification
-                        && let TmuxRole::Gateway {
-                            session_id,
-                            session_name,
-                            ..
-                        } = &mut self.tmux_role
+                    if let TmuxNotification::SessionChanged { ref name, .. } = notification
+                        && let TmuxRole::Gateway { session_name, .. } = &mut self.tmux_role
                     {
-                        *session_id = Some(session);
                         *session_name = name.clone();
                     }
                     self.actions.push(TabAction::TmuxNotification {
@@ -1013,6 +994,8 @@ impl SessionTab {
         }
         for event in self.terminal.take_events() {
             match event {
+                // tmux itself answers what programs in its panes ask.
+                TermEvent::Reply(_) if matches!(self.tmux_role, TmuxRole::Pane { .. }) => {}
                 TermEvent::Reply(bytes) => self.send_input(bytes),
                 TermEvent::Title(title) => self.remote_title = Some(title),
                 TermEvent::ResetTitle => self.remote_title = None,
@@ -1073,92 +1056,119 @@ impl SessionTab {
         self.answer_prompt(None);
     }
 
-    fn tmux_gateway_ui(&mut self, ui: &mut Ui) {
+    /// Shown until tmux has listed its windows.
+    fn tmux_attaching_ui(&mut self, ui: &mut Ui) {
+        if !matches!(self.tmux_role, TmuxRole::Gateway { .. }) {
+            return;
+        }
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Attaching to tmux…");
+                    if ui.button("Cancel").clicked() {
+                        self.send_session(SessionCommand::ExitTmuxControlMode { force: true });
+                    }
+                });
+            });
+    }
+
+    /// The tmux command field and the protocol log, when shown.
+    pub(crate) fn tmux_tools_ui(&mut self, ui: &mut Ui) {
         let TmuxRole::Gateway {
-            session_name,
             protocol_log,
             show_log,
+            show_command,
             custom_command,
             ..
         } = &mut self.tmux_role
         else {
             return;
         };
-        let mut detach = false;
-        let mut force_quit = false;
-        let mut new_win = false;
-        let mut run_cmd = None;
-
-        egui::Frame::NONE
-            .fill(ui.visuals().faint_bg_color)
-            .inner_margin(egui::Margin::symmetric(8, 6))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(format!("tmux -CC Gateway ({session_name})")).strong());
-                    if ui
-                        .button("Detach (Esc)")
-                        .on_hover_text("Detach cleanly and keep tmux running on the server")
-                        .clicked()
-                    {
-                        detach = true;
-                    }
-                    if ui
-                        .button("New tmux window")
-                        .on_hover_text("Create a new window in this tmux session")
-                        .clicked()
-                    {
-                        new_win = true;
-                    }
-                    if ui
-                        .button("Force exit (X)")
-                        .on_hover_text("Force exit tmux control mode and run stty sane")
-                        .clicked()
-                    {
-                        force_quit = true;
-                    }
-                    widgets::checkbox(ui, show_log, "Protocol log");
+        let mut run = None;
+        if *show_command {
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let id = ui.make_persistent_id("tmux-command");
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(custom_command)
+                                .id(id)
+                                .margin(crate::theme::FIELD_MARGIN)
+                                .hint_text("tmux command, e.g. select-layout tiled")
+                                .desired_width(320.0),
+                        );
+                        edit.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::TextInput, true, "tmux command")
+                        });
+                        let (enter, escape) = ui.input(|i| {
+                            (
+                                i.key_pressed(egui::Key::Enter),
+                                i.key_pressed(egui::Key::Escape),
+                            )
+                        });
+                        let enter = edit.lost_focus() && enter;
+                        if (ui.button("Run").clicked() || enter)
+                            && !custom_command.trim().is_empty()
+                        {
+                            run = Some(std::mem::take(custom_command));
+                            edit.request_focus();
+                        }
+                        if widgets::icon_button(ui, icons::CLOSE, "Hide the command field")
+                            .clicked()
+                            || (edit.lost_focus() && escape)
+                        {
+                            *show_command = false;
+                        }
+                    });
                 });
-                ui.horizontal(|ui| {
-                    ui.label("Command:");
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(custom_command)
-                            .margin(crate::theme::FIELD_MARGIN)
-                            .hint_text("e.g. new-window -n logs")
-                            .desired_width(240.0),
-                    );
-                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (ui.button("Run").clicked() || enter) && !custom_command.trim().is_empty() {
-                        run_cmd = Some(std::mem::take(custom_command));
-                    }
-                });
-                if *show_log && !protocol_log.is_empty() {
-                    ui.separator();
+        }
+        if *show_log {
+            egui::Frame::NONE
+                .fill(theme::colors(ui.visuals()).chrome)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .max_height(120.0)
+                        .auto_shrink([false, true])
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
                             for line in protocol_log.iter() {
                                 ui.monospace(line);
                             }
                         });
-                }
-            });
-
-        if detach {
-            self.send_session(SessionCommand::ExitTmuxControlMode { force: false });
+                });
         }
-        if force_quit {
-            self.send_session(SessionCommand::ExitTmuxControlMode { force: true });
-        }
-        if new_win {
-            self.send_session(SessionCommand::TmuxAction(TmuxClientAction::NewWindow {
-                cwd: None,
-            }));
-        }
-        if let Some(command) = run_cmd {
+        if let Some(command) = run {
             self.send_session(SessionCommand::TmuxAction(TmuxClientAction::RawCommand {
                 command,
             }));
+        }
+    }
+
+    /// Draw a tmux pane, with its first cell at `origin`.
+    pub(crate) fn tmux_pane_ui(
+        &mut self,
+        ui: &mut Ui,
+        origin: egui::Pos2,
+        scrollbar: f32,
+        idle_focus: bool,
+    ) {
+        let out = self
+            .view
+            .show_grid(ui, &mut self.terminal, origin, scrollbar, idle_focus);
+        self.send_typed(out.send);
+    }
+
+    /// Send what was typed in this tab: here, or to every tab.
+    fn send_typed(&mut self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+        } else if self.broadcast {
+            self.outbox.extend(bytes);
+        } else {
+            self.send_input(bytes);
         }
     }
 
@@ -1257,6 +1267,36 @@ impl SessionTab {
                     });
                 });
         }
+        self.tunnels_ui(ui);
+        self.tmux_attaching_ui(ui);
+        self.bars_ui(ui);
+        self.files_ui(ui);
+        let out = self.view.show(ui, &mut self.terminal);
+        if self.state == TabState::Connected {
+            // Also catches resizes that happened while connecting.
+            let size = self.terminal.size();
+            if size != self.remote_size {
+                self.send_session(SessionCommand::Resize(size.0, size.1));
+                self.remote_size = size;
+                if let Some(recording) = &mut self.recording
+                    && recording.resize(size.0, size.1).is_err()
+                {
+                    self.recording = None;
+                }
+            }
+            self.send_typed(out.send);
+        }
+    }
+
+    /// The bars above the terminal: paused output, a running script, find.
+    pub(crate) fn bars_ui(&mut self, ui: &mut Ui) {
+        self.tmux_pane_banner_ui(ui);
+        self.script_ui(ui);
+        self.find_ui(ui);
+    }
+
+    /// The outcome of each saved tunnel.
+    pub(crate) fn tunnels_ui(&mut self, ui: &mut Ui) {
         if !self.tunnels.is_empty() {
             egui::Frame::NONE
                 .inner_margin(egui::Margin::symmetric(10, 4))
@@ -1276,10 +1316,10 @@ impl SessionTab {
                     });
                 });
         }
-        self.tmux_gateway_ui(ui);
-        self.tmux_pane_banner_ui(ui);
-        self.script_ui(ui);
-        self.find_ui(ui);
+    }
+
+    /// The SFTP panel, when shown.
+    pub(crate) fn files_ui(&mut self, ui: &mut Ui) {
         let panel_id = egui::Id::unique(("files", self.id));
         if let Some(files) = &mut self.files {
             files.poll();
@@ -1291,43 +1331,6 @@ impl SessionTab {
                 .show(ui, |ui| files.ui(ui));
             if let Some(dir) = files.chosen_dir.take() {
                 self.actions.push(TabAction::RememberDownloadFolder(dir));
-            }
-        }
-        let out = self.view.show(ui, &mut self.terminal);
-        if self.state == TabState::Connected {
-            // Also catches resizes that happened while connecting.
-            let size = self.terminal.size();
-            if size != self.remote_size {
-                match &self.tmux_role {
-                    TmuxRole::Pane {
-                        sender, pane_id, ..
-                    } => {
-                        if !ui.input(|i| i.pointer.primary_down()) {
-                            sender.send(SessionCommand::TmuxResizePane {
-                                pane_id: *pane_id,
-                                cols: size.0,
-                                rows: size.1,
-                            });
-                            self.remote_size = size;
-                        }
-                    }
-                    _ => {
-                        self.send_session(SessionCommand::Resize(size.0, size.1));
-                        self.remote_size = size;
-                    }
-                }
-                if let Some(recording) = &mut self.recording
-                    && recording.resize(size.0, size.1).is_err()
-                {
-                    self.recording = None;
-                }
-            }
-            if !out.send.is_empty() {
-                if self.broadcast && !matches!(self.tmux_role, TmuxRole::Gateway { .. }) {
-                    self.outbox.extend(out.send);
-                } else {
-                    self.send_input(out.send);
-                }
             }
         }
     }

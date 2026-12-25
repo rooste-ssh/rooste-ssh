@@ -57,7 +57,11 @@ pub struct TmuxWindowSnapshot {
     pub id: TmuxWindowId,
     pub name: String,
     pub active: bool,
+    /// Its place among the session's windows.
+    pub index: u32,
     pub layout: Option<LayoutNode>,
+    /// What the window shows: like `layout`, or one pane while it's zoomed.
+    pub visible_layout: Option<LayoutNode>,
     pub panes: Vec<TmuxPaneSnapshot>,
 }
 
@@ -84,6 +88,14 @@ pub enum TmuxClientAction {
     SelectWindow { window: TmuxWindowId },
     /// Focus a specific pane (`select-pane -t %id`).
     SelectPane { pane: TmuxPaneId },
+    /// Set a pane's width or height in cells (`resize-pane -t %id -x <cols>`).
+    ResizePane {
+        pane: TmuxPaneId,
+        cols: Option<u16>,
+        rows: Option<u16>,
+    },
+    /// Let a pane fill its window, or put it back (`resize-pane -Z -t %id`).
+    ZoomPane { pane: TmuxPaneId },
     /// Rename a window (`rename-window -t @id <name>`).
     RenameWindow { window: TmuxWindowId, name: String },
     /// Resume a flow-control paused pane (`refresh-client -A '%id:continue'`).
@@ -114,6 +126,17 @@ impl TmuxClientAction {
             Self::KillWindow { window } => format!("kill-window -t {}\n", window),
             Self::SelectWindow { window } => format!("select-window -t {}\n", window),
             Self::SelectPane { pane } => format!("select-pane -t {}\n", pane),
+            Self::ResizePane { pane, cols, rows } => {
+                let size = |flag, cells: &Option<u16>| {
+                    cells.map_or_else(String::new, |n| format!(" -{flag} {}", n.max(1)))
+                };
+                format!(
+                    "resize-pane -t {pane}{}{}\n",
+                    size('x', cols),
+                    size('y', rows)
+                )
+            }
+            Self::ZoomPane { pane } => format!("resize-pane -Z -t {}\n", pane),
             Self::RenameWindow { window, name } => {
                 format!("rename-window -t {} {}\n", window, escape_tmux_arg(name))
             }
@@ -148,7 +171,14 @@ enum PendingCmd {
     ListPanes {
         finalize_attach: bool,
     },
-    CapturePane {
+    /// Where a new pane's cursor is, asked for right before its contents.
+    PaneState {
+        pane: TmuxPaneId,
+    },
+    CaptureHistory {
+        pane: TmuxPaneId,
+    },
+    CaptureScreen {
         pane: TmuxPaneId,
     },
     UserCommand,
@@ -190,6 +220,38 @@ pub enum MachineEvent {
     },
 }
 
+/// What is known about a new pane until its screen arrives.
+#[derive(Debug, Default)]
+struct PaneCapture {
+    cursor: Option<(u32, u32)>,
+    alternate_screen: bool,
+    has_history: bool,
+    history: Vec<String>,
+}
+
+impl PaneCapture {
+    /// The bytes that make an empty terminal of the pane's size look like it.
+    fn replay(&self, screen: &[String]) -> Vec<u8> {
+        // Output that arrived in the meantime is on the captured screen too.
+        let mut out = String::from("\x1b[H\x1b[2J\x1b[3J");
+        for line in &self.history {
+            out.push_str(line);
+            out.push_str("\x1b[m\r\n");
+        }
+        if self.alternate_screen {
+            out.push_str("\x1b[?1049h\x1b[H\x1b[2J");
+        }
+        // tmux sends every row, also the empty ones below the text, so this
+        // scrolls the history out of sight.
+        out.push_str(&screen.join("\r\n"));
+        out.push_str("\x1b[m");
+        if let Some((x, y)) = self.cursor {
+            out.push_str(&format!("\x1b[{};{}H", y + 1, x + 1));
+        }
+        out.into_bytes()
+    }
+}
+
 /// Pure sans-I/O state machine managing a `tmux -CC` control session.
 #[derive(Debug)]
 pub struct TmuxMachine {
@@ -200,6 +262,7 @@ pub struct TmuxMachine {
     pub windows: BTreeMap<TmuxWindowId, TmuxWindowSnapshot>,
     pub panes: BTreeMap<TmuxPaneId, TmuxPaneSnapshot>,
     staged_windows: Option<BTreeMap<TmuxWindowId, TmuxWindowSnapshot>>,
+    captures: BTreeMap<TmuxPaneId, PaneCapture>,
     scrollback_capture: usize,
     pause_after_secs: u16,
     attached_once: bool,
@@ -243,6 +306,7 @@ impl TmuxMachine {
             windows: BTreeMap::new(),
             panes: BTreeMap::new(),
             staged_windows: None,
+            captures: BTreeMap::new(),
             scrollback_capture: if scrollback_capture == 0 {
                 0
             } else {
@@ -325,12 +389,36 @@ impl TmuxMachine {
     pub fn queue_sync_topology(&mut self, out: &mut String, finalize_attach: bool) {
         self.queue_command(
             PendingCmd::ListWindows,
-            "list-windows -F \"#{window_id}|~|#{window_active}|~|#{window_layout}|~|#{window_name}\"\n",
+            "list-windows -F \"#{window_id}|~|#{window_active}|~|#{window_layout}|~|#{window_visible_layout}|~|#{window_index}|~|#{window_name}\"\n",
             out,
         );
         self.queue_command(
             PendingCmd::ListPanes { finalize_attach },
             "list-panes -s -F \"#{window_id}|~|#{pane_id}|~|#{pane_active}|~|#{pane_width}|~|#{pane_height}|~|#{q:pane_current_path}|~|#{pane_title}\"\n",
+            out,
+        );
+    }
+
+    /// Queue the commands that fetch what a new pane shows.
+    fn queue_capture(&mut self, pane: TmuxPaneId, out: &mut String) {
+        self.queue_command(
+            PendingCmd::PaneState { pane },
+            &format!(
+                "display-message -p -t {pane} \"#{{cursor_x}},#{{cursor_y}},#{{alternate_on}},#{{history_size}}\"\n"
+            ),
+            out,
+        );
+        self.queue_command(
+            PendingCmd::CaptureHistory { pane },
+            &format!(
+                "capture-pane -p -e -J -S -{} -E -1 -t {pane}\n",
+                self.scrollback_capture
+            ),
+            out,
+        );
+        self.queue_command(
+            PendingCmd::CaptureScreen { pane },
+            &format!("capture-pane -p -e -J -t {pane}\n"),
             out,
         );
     }
@@ -407,13 +495,15 @@ impl TmuxMachine {
             PendingCmd::ListWindows => {
                 let mut staged = BTreeMap::new();
                 for line in &resp.lines {
-                    let mut parts = line.splitn(4, FIELD_SEP);
+                    let mut parts = line.splitn(6, FIELD_SEP);
                     let Some(win_id) = parts.next().and_then(|s| s.parse::<TmuxWindowId>().ok())
                     else {
                         continue;
                     };
                     let active = parts.next() == Some("1");
                     let layout = parts.next().and_then(|s| parse_layout(s).ok());
+                    let visible_layout = parts.next().and_then(|s| parse_layout(s).ok());
+                    let index = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
                     let name = parts.next().unwrap_or("shell").to_owned();
                     staged.insert(
                         win_id,
@@ -421,7 +511,9 @@ impl TmuxMachine {
                             id: win_id,
                             name,
                             active,
+                            index,
                             layout,
+                            visible_layout,
                             panes: Vec::new(),
                         },
                     );
@@ -474,14 +566,7 @@ impl TmuxMachine {
                     if (!self.attached_once || !previous_panes.contains(&pane_id))
                         && self.scrollback_capture > 0
                     {
-                        self.queue_command(
-                            PendingCmd::CapturePane { pane: pane_id },
-                            &format!(
-                                "capture-pane -p -e -J -S -{} -t {}\n",
-                                self.scrollback_capture, pane_id
-                            ),
-                            follow_up_cmds,
-                        );
+                        self.queue_capture(pane_id, follow_up_cmds);
                     }
                 }
                 self.windows = staged_windows;
@@ -489,25 +574,39 @@ impl TmuxMachine {
                 if finalize_attach || !self.attached_once {
                     self.attached_once = true;
                 }
+                let mut windows: Vec<_> = self.windows.values().cloned().collect();
+                windows.sort_by_key(|w| (w.index, w.id));
                 out.push(MachineEvent::TopologySynced {
                     session_id: self.session_id,
                     session_name: self.session_name.clone(),
-                    windows: self.windows.values().cloned().collect(),
+                    windows,
                 });
             }
-            PendingCmd::CapturePane { pane } => {
+            PendingCmd::PaneState { pane } => {
+                let mut capture = PaneCapture::default();
+                if let Some(line) = resp.lines.first() {
+                    let mut parts = line.split(',').map(|n| n.parse::<u32>().ok());
+                    let (x, y) = (parts.next().flatten(), parts.next().flatten());
+                    capture.cursor = x.zip(y);
+                    capture.alternate_screen = parts.next().flatten() == Some(1);
+                    capture.has_history = parts.next().flatten().is_some_and(|n| n > 0);
+                }
+                self.captures.insert(pane, capture);
+            }
+            PendingCmd::CaptureHistory { pane } => {
+                // Without any history, tmux answers with the screen's first line.
+                if let Some(capture) = self.captures.get_mut(&pane)
+                    && capture.has_history
+                {
+                    capture.history = resp.lines;
+                }
+            }
+            PendingCmd::CaptureScreen { pane } => {
+                let capture = self.captures.remove(&pane).unwrap_or_default();
                 if !resp.lines.is_empty() {
-                    let mut buf = Vec::new();
-                    for (idx, line) in resp.lines.iter().enumerate() {
-                        if idx > 0 {
-                            buf.extend_from_slice(b"\r\n");
-                        }
-                        buf.extend_from_slice(line.as_bytes());
-                    }
-                    buf.extend_from_slice(b"\r\n");
                     out.push(MachineEvent::PaneOutput {
                         pane_id: pane,
-                        bytes: buf,
+                        bytes: capture.replay(&resp.lines),
                     });
                 }
             }
@@ -571,7 +670,10 @@ impl TmuxMachine {
                 out.push(MachineEvent::Notification(notif));
             }
             TmuxNotification::LayoutChange {
-                window, ref layout, ..
+                window,
+                ref layout,
+                ref visible_layout,
+                ..
             } => {
                 let mut panes_changed = false;
                 let layout_panes = layout.panes();
@@ -593,6 +695,7 @@ impl TmuxMachine {
                         panes_changed = true;
                     }
                     win.layout = Some(layout.clone());
+                    win.visible_layout = visible_layout.clone();
                 } else {
                     panes_changed = true;
                 }
@@ -661,7 +764,7 @@ mod tests {
                           %begin 1 3 1\n%end 1 3 1\n\
                           %begin 1 4 1\n%end 1 4 1\n\
                           %begin 1 5 1\n\
-                          @0|~|1|~|b25f,120x40,0,0,0|~|dev\n\
+                          @0|~|1|~|b25f,120x40,0,0,0|~|b25f,120x40,0,0,0|~|0|~|dev\n\
                           %end 1 5 1\n\
                           %begin 1 6 1\n\
                           @0|~|%0|~|1|~|120|~|40|~|/home/alex/project|~|nvim\n\
@@ -689,7 +792,7 @@ mod tests {
 
         // list-windows succeeds, but list-panes returns an error
         let partial_fail = b"%begin 1 5 1\n\
-                             @0|~|1|~|b25f,120x40,0,0,0|~|dev\n\
+                             @0|~|1|~|b25f,120x40,0,0,0|~|b25f,120x40,0,0,0|~|0|~|dev\n\
                              %end 1 5 1\n\
                              %begin 1 6 1\n\
                              error reading panes\n\
@@ -706,6 +809,81 @@ mod tests {
     }
 
     #[test]
+    fn new_panes_look_as_they_do_in_tmux() {
+        let attach = |state: &str, history: &str| {
+            let mut machine = TmuxMachine::new(20, 3, 100, 5);
+            let mut stream = String::new();
+            for n in 1..=4 {
+                stream.push_str(&format!("%begin 1 {n} 1\n%end 1 {n} 1\n"));
+            }
+            for (n, reply) in [
+                (5, "@0|~|1|~|b25f,20x3,0,0,0|~|b25f,20x3,0,0,0|~|0|~|dev"),
+                (6, "@0|~|%0|~|1|~|20|~|3|~|/home|~|sh"),
+                (7, state),
+                (8, history),
+                (9, "$ ls\n$\n"),
+            ] {
+                stream.push_str(&format!("%begin 1 {n} 1\n{reply}\n%end 1 {n} 1\n"));
+            }
+            machine
+                .feed(stream.as_bytes())
+                .into_iter()
+                .find_map(|e| match e {
+                    MachineEvent::PaneOutput { bytes, .. } => {
+                        Some(String::from_utf8(bytes).unwrap())
+                    }
+                    _ => None,
+                })
+                .expect("the pane's screen")
+        };
+        const CLEAR: &str = "\x1b[H\x1b[2J\x1b[3J";
+        // Every row, then the cursor, not a new line at the end.
+        assert_eq!(
+            attach("2,1,0,1", "old"),
+            format!("{CLEAR}old\x1b[m\r\n$ ls\r\n$\r\n\x1b[m\x1b[2;3H")
+        );
+        // Without history, tmux repeats the first line of the screen.
+        assert_eq!(
+            attach("2,1,0,0", "$ ls"),
+            format!("{CLEAR}$ ls\r\n$\r\n\x1b[m\x1b[2;3H")
+        );
+        // A full-screen program: the history stays on the normal screen.
+        assert_eq!(
+            attach("0,0,1,1", "old"),
+            format!("{CLEAR}old\x1b[m\r\n\x1b[?1049h\x1b[H\x1b[2J$ ls\r\n$\r\n\x1b[m\x1b[1;1H")
+        );
+    }
+
+    #[test]
+    fn windows_come_in_their_order_with_the_zoomed_layout() {
+        let mut machine = TmuxMachine::new(20, 3, 0, 5);
+        let mut stream = String::new();
+        for n in 1..=4 {
+            stream.push_str(&format!("%begin 1 {n} 1\n%end 1 {n} 1\n"));
+        }
+        stream.push_str(
+            "%begin 1 5 1\n\
+             @7|~|0|~|b25f,20x3,0,0,0|~|b25f,20x3,0,0,0|~|0|~|first\n\
+             @2|~|1|~|b25f,20x3,0,0{10x3,0,0,1,9x3,11,0,2}|~|b25f,20x3,0,0,2|~|1|~|second\n\
+             %end 1 5 1\n\
+             %begin 1 6 1\n%end 1 6 1\n",
+        );
+        let events = machine.feed(stream.as_bytes());
+        let windows = events
+            .iter()
+            .find_map(|e| match e {
+                MachineEvent::TopologySynced { windows, .. } => Some(windows),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(windows[0].name, "first");
+        assert_eq!(windows[1].name, "second");
+        let panes = |layout: &Option<LayoutNode>| layout.as_ref().unwrap().panes().len();
+        assert_eq!(panes(&windows[1].layout), 2);
+        assert_eq!(panes(&windows[1].visible_layout), 1);
+    }
+
+    #[test]
     fn scrollback_capture_zero_disables_pane_capture() {
         let mut machine = TmuxMachine::new(120, 40, 0, 5);
         let bootstrap = b"%begin 1 1 0\n%end 1 1 0\n\
@@ -713,7 +891,7 @@ mod tests {
                           %begin 1 3 1\n%end 1 3 1\n\
                           %begin 1 4 1\n%end 1 4 1\n\
                           %begin 1 5 1\n\
-                          @0|~|1|~|b25f,120x40,0,0,0|~|dev\n\
+                          @0|~|1|~|b25f,120x40,0,0,0|~|b25f,120x40,0,0,0|~|0|~|dev\n\
                           %end 1 5 1\n\
                           %begin 1 6 1\n\
                           @0|~|%0|~|1|~|120|~|40|~|/home|~|shell\n\
@@ -738,7 +916,7 @@ mod tests {
                                   %begin 1 3 1\n%end 1 3 1\n\
                                   %begin 1 4 1\n%end 1 4 1\n\
                                   %begin 1 5 1\n\
-                                  @0|~|1|~|a1b2,120x40,0,0{60x40,0,0,0,60x40,60,0,1}|~|dev\n\
+                                  @0|~|1|~|a1b2,120x40,0,0{60x40,0,0,0,60x40,60,0,1}|~|a1b2,120x40,0,0{60x40,0,0,0,60x40,60,0,1}|~|0|~|dev\n\
                                   %end 1 5 1\n\
                                   %begin 1 6 1\n\
                                   @0|~|%0|~|1|~|60|~|40|~|/home|~|shell\n\
@@ -771,7 +949,7 @@ mod tests {
                                 %begin 1 3 1\n%end 1 3 1\n\
                                 %begin 1 4 1\n%end 1 4 1\n\
                                 %begin 1 5 1\n\
-                                @0|~|1|~|b25f,120x40,0,0,0|~|dev\n\
+                                @0|~|1|~|b25f,120x40,0,0,0|~|b25f,120x40,0,0,0|~|0|~|dev\n\
                                 %end 1 5 1\n\
                                 %begin 1 6 1\n\
                                 @0|~|%0|~|1|~|120|~|40|~|/home|~|shell\n\
@@ -824,7 +1002,7 @@ mod tests {
               %begin 1 3 1\n%end 1 3 1\n\
               %begin 1 4 1\n%end 1 4 1\n\
               %begin 1 5 1\n\
-              @0|~|1|~|b25f,120x40,0,0,0|~|my window|~|odd\n\
+              @0|~|1|~|b25f,120x40,0,0,0|~|b25f,120x40,0,0,0|~|0|~|my window|~|odd\n\
               %end 1 5 1\n\
               %begin 1 6 1\n\
               @0|~|%0|~|1|~|120|~|40|~|/home/a\\|~\\|b\\ c|~|vim: a|~|b.txt\n\
@@ -878,7 +1056,7 @@ mod tests {
                  %begin 1 9 1\nrooste-sync-1\n%end 1 9 1\n\
                  %begin 1 10 1\ny\n%end 1 10 1\n\
                  %begin 1 11 1\n{marker}\n%end 1 11 1\n\
-                 %begin 1 12 1\n@0|~|1|~|b25f,120x40,0,0,0|~|dev\n%end 1 12 1\n\
+                 %begin 1 12 1\n@0|~|1|~|b25f,120x40,0,0,0|~|b25f,120x40,0,0,0|~|0|~|dev\n%end 1 12 1\n\
                  %begin 1 13 1\n@0|~|%0|~|1|~|120|~|40|~|/home|~|sh\n%end 1 13 1\n"
             )
             .as_bytes(),

@@ -1,6 +1,6 @@
 //! The application window: menu, session manager, tabs and dialogs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -9,19 +9,17 @@ use egui_tiles::{Container, LinearDir, SimplificationOptions, Tile, TileId, Tree
 use rooste_core::import::{putty, ssh_config};
 use rooste_core::{Config, ConfigLocation, Profile, Protocol, SecretStore, Settings, Theme};
 use rooste_protocols::ssh::AgentSource;
-use rooste_tmux::{
-    LayoutNode, TmuxClientAction, TmuxNotification, TmuxPaneId, TmuxSessionId, TmuxWindowId,
-    TmuxWindowSnapshot,
-};
+use rooste_tmux::TmuxWindowSnapshot;
 
 use crate::dialogs::{self, Decision, ProfileEditor, SettingsEditor};
 use crate::icons;
 use crate::manager::{self, ManagerAction, ManagerState};
 use crate::palette::{self as command_palette, Command};
 use crate::picker::{PickId, PickKind, Picker, path_row};
-use crate::session::{ConnectRequest, SessionCommand};
+use crate::session::ConnectRequest;
 use crate::tab::{SessionTab, TabAction, TmuxRole};
 use crate::theme;
+use crate::tmux::{TmuxTarget, TmuxView};
 use crate::tools::{AgentAction, AgentWindow, KeyConverter, KeyGenerator};
 use crate::widgets;
 
@@ -108,8 +106,12 @@ pub enum Dialog {
     Settings(SettingsEditor),
     DeleteProfile(String),
     CloseTab(TileId),
+    /// Close a window or pane in the tmux session of the tab with this id.
+    CloseTmux(u64, TmuxTarget),
     QuickConnect,
-    Palette { query: String },
+    Palette {
+        query: String,
+    },
     KeyGenerator(Box<KeyGenerator>),
     KeyConverter(Box<KeyConverter>),
     Agent(Box<AgentWindow>),
@@ -137,6 +139,10 @@ struct TabBehavior {
     menu_actions: Vec<(TileId, TabMenuAction)>,
     /// Where scripts are kept, for the "Run script" menu.
     scripts_dir: Option<PathBuf>,
+    /// The app's tmux sessions, while the tabs are drawn.
+    tmux: BTreeMap<u64, TmuxView>,
+    /// Windows and panes to close, in the tab with this id.
+    tmux_close: Vec<(u64, TmuxTarget)>,
     /// Some terminal has the keyboard focus.
     terminal_focused: bool,
     /// The "New tab" button was clicked.
@@ -171,7 +177,14 @@ enum TabMenuAction {
 
 impl egui_tiles::Behavior<SessionTab> for TabBehavior {
     fn pane_ui(&mut self, ui: &mut Ui, _tile_id: TileId, tab: &mut SessionTab) -> UiResponse {
-        tab.ui(ui);
+        match self.tmux.get_mut(&tab.id) {
+            Some(tmux) => {
+                if let Some(target) = tmux.ui(ui, tab) {
+                    self.tmux_close.push((tab.id, target));
+                }
+            }
+            None => tab.ui(ui),
+        }
         UiResponse::None
     }
 
@@ -240,7 +253,11 @@ impl egui_tiles::Behavior<SessionTab> for TabBehavior {
         state: &egui_tiles::TabState,
     ) -> egui::Response {
         let c = theme::colors(ui.visuals());
-        let (name, label, badges, status, focused, gateway) = match tiles.get(tile_id) {
+        let tmux = match tiles.get(tile_id) {
+            Some(Tile::Pane(tab)) => self.tmux.get(&tab.id).map(TmuxView::has_focus),
+            _ => None,
+        };
+        let (name, label, badges, status, focused) = match tiles.get(tile_id) {
             Some(Tile::Pane(tab)) => (
                 tab.name.clone(),
                 tab.title(),
@@ -250,19 +267,11 @@ impl egui_tiles::Behavior<SessionTab> for TabBehavior {
                     TabState::Connecting(_) | TabState::Reconnecting { .. } => TabStatus::Busy,
                     TabState::Closed(_) | TabState::Failed(_) => TabStatus::Ended,
                 },
-                tab.view.has_focus,
-                matches!(tab.tmux_role, TmuxRole::Gateway { .. }),
+                tmux.unwrap_or(tab.view.has_focus),
             ),
             _ => {
                 let text = self.tab_title_for_tile(tiles, tile_id).text().to_owned();
-                (
-                    text.clone(),
-                    text,
-                    Vec::new(),
-                    TabStatus::Live,
-                    false,
-                    false,
-                )
+                (text.clone(), text, Vec::new(), TabStatus::Live, false)
             }
         };
         const MARGIN: f32 = 12.0;
@@ -281,8 +290,19 @@ impl egui_tiles::Behavior<SessionTab> for TabBehavior {
         let mut job = egui::text::LayoutJob::simple_singleline(name, font, color);
         job.wrap = egui::text::TextWrapping::truncate_at_width(220.0);
         let galley = ui.painter().layout_job(job);
-        let width =
-            MARGIN + STATUS + galley.size().x + badges.len() as f32 * BADGE + CLOSE + MARGIN;
+        let tag = tmux.is_some().then(|| {
+            let font = egui::FontId::proportional(12.0);
+            ui.painter()
+                .layout_no_wrap("tmux".to_owned(), font, c.muted)
+        });
+        let tag_width = tag.as_ref().map_or(0.0, |tag| tag.size().x + 8.0);
+        let width = MARGIN
+            + STATUS
+            + galley.size().x
+            + tag_width
+            + badges.len() as f32 * BADGE
+            + CLOSE
+            + MARGIN;
         let (_, tab_rect) = ui.allocate_space(egui::vec2(width, ui.available_height()));
 
         let draggable = self.is_tile_draggable(tiles, tile_id);
@@ -315,9 +335,6 @@ impl egui_tiles::Behavior<SessionTab> for TabBehavior {
             let mut x = tab_rect.left() + MARGIN;
             let dot = egui::pos2(x + 4.0, middle);
             match status {
-                TabStatus::Live if gateway => {
-                    painter.circle_filled(dot, 3.5, c.accent);
-                }
                 TabStatus::Live => {
                     painter.circle_filled(dot, 3.5, c.connected);
                 }
@@ -339,6 +356,11 @@ impl egui_tiles::Behavior<SessionTab> for TabBehavior {
             let name_width = galley.size().x;
             painter.galley(egui::pos2(x, top), galley, color);
             x += name_width + 6.0;
+            if let Some(tag) = tag {
+                let top = middle - tag.size().y / 2.0;
+                painter.galley(egui::pos2(x + 2.0, top), tag, c.muted);
+                x += tag_width;
+            }
             for (icon, _) in &badges {
                 painter.text(
                     egui::pos2(x, middle),
@@ -379,15 +401,7 @@ impl egui_tiles::Behavior<SessionTab> for TabBehavior {
             }
         }
 
-        let resp = self.on_tab_button(tiles, tile_id, tab_response);
-
-        // Beside the tmux gateway tab (main session): a new tmux window.
-        if gateway && widgets::icon_button(ui, icons::SPLIT_RIGHT, "New tmux window").clicked() {
-            self.menu_actions
-                .push((tile_id, TabMenuAction::TmuxNewWindow));
-        }
-
-        resp
+        self.on_tab_button(tiles, tile_id, tab_response)
     }
 
     fn on_tab_button(
@@ -396,20 +410,25 @@ impl egui_tiles::Behavior<SessionTab> for TabBehavior {
         tile_id: TileId,
         response: egui::Response,
     ) -> egui::Response {
-        if response.clicked()
-            && let Some(Tile::Pane(tab)) = tiles.get_mut(tile_id)
-        {
-            tab.view.focus_requested = true;
-        }
-        let Some(Tile::Pane(tab)) = tiles.get(tile_id) else {
+        let Some(Tile::Pane(tab)) = tiles.get_mut(tile_id) else {
             return response;
         };
         let ended = tab.has_ended();
+        let is_tmux = self.tmux.contains_key(&tab.id);
+        // With tmux, the menu is about the active pane.
+        let tab = match self.tmux.get_mut(&tab.id) {
+            Some(tmux) => match tmux.active_pane_mut() {
+                Some(pane) => pane,
+                None => tab,
+            },
+            None => tab,
+        };
+        if response.clicked() {
+            tab.view.focus_requested = true;
+        }
         let logging = tab.log.is_some();
         let recording = tab.recording.is_some();
         let running_script = tab.script.is_some();
-        let is_tmux = !matches!(tab.tmux_role, TmuxRole::None);
-        let is_tmux_pane = matches!(tab.tmux_role, TmuxRole::Pane { .. });
         let scripts_dir = self.scripts_dir.clone();
         response.context_menu(|ui| {
             let mut item = |ui: &mut Ui, label: &str, action: TabMenuAction| {
@@ -452,11 +471,9 @@ impl egui_tiles::Behavior<SessionTab> for TabBehavior {
                     item(ui, "Open scripts folder", TabMenuAction::OpenScriptsFolder);
                 });
             }
-            if is_tmux_pane {
+            if is_tmux {
                 ui.separator();
                 item(ui, "tmux: Synchronize panes", TabMenuAction::TmuxSyncPanes);
-            }
-            if is_tmux {
                 item(ui, "tmux: New window", TabMenuAction::TmuxNewWindow);
                 item(ui, "tmux: Detach session", TabMenuAction::TmuxDetach);
             }
@@ -486,6 +503,8 @@ pub struct RoosteApp {
     config_path: Option<PathBuf>,
     secrets: Arc<dyn SecretStore>,
     pub tree: Tree<SessionTab>,
+    /// The tmux sessions, by the id of the tab they are shown in.
+    pub tmux: BTreeMap<u64, TmuxView>,
     pub manager: ManagerState,
     pub dialog: Option<Dialog>,
     pub quick: ConnectForm,
@@ -510,10 +529,10 @@ pub struct RoosteApp {
     serial_ports: Vec<String>,
     /// Native file dialogs for the "Browse…" buttons.
     pub picker: Picker,
-    /// The tab waiting for the "Start logging…" dialog.
-    log_target: Option<TileId>,
-    /// The tab waiting for the "Record session…" dialog.
-    recording_target: Option<TileId>,
+    /// The session waiting for the "Start logging…" dialog.
+    log_target: Option<u64>,
+    /// The session waiting for the "Record session…" dialog.
+    recording_target: Option<u64>,
     known_hosts: Option<PathBuf>,
     imports: ImportSources,
     window_title: String,
@@ -593,6 +612,7 @@ impl RoosteApp {
             ctx: None,
             serial_ports: Vec::new(),
             picker,
+            tmux: BTreeMap::new(),
             log_target: None,
             recording_target: None,
             known_hosts: None,
@@ -738,32 +758,54 @@ impl RoosteApp {
         &*self.secrets
     }
 
-    /// All open tabs.
+    /// All open sessions: the tabs, and the tmux panes in them.
     pub fn tabs(&self) -> impl Iterator<Item = &SessionTab> {
-        self.tree.tiles.tiles().filter_map(|tile| match tile {
+        let tabs = self.tree.tiles.tiles().filter_map(|tile| match tile {
             Tile::Pane(tab) => Some(tab),
             Tile::Container(_) => None,
-        })
+        });
+        tabs.chain(self.tmux.values().flat_map(|tmux| tmux.panes.values()))
     }
 
-    /// All open tabs, mutably.
+    /// All open sessions, mutably.
     pub fn tabs_mut(&mut self) -> impl Iterator<Item = &mut SessionTab> {
-        self.tree
+        let tabs = self
+            .tree
             .tiles
             .iter_mut()
             .filter_map(|(_, tile)| match tile {
                 Tile::Pane(tab) => Some(tab),
                 Tile::Container(_) => None,
-            })
+            });
+        let panes = self.tmux.values_mut();
+        tabs.chain(panes.flat_map(|tmux| tmux.panes.values_mut()))
     }
 
-    fn tab_ids(&self) -> Vec<TileId> {
-        self.tree
-            .tiles
-            .iter()
-            .filter(|(_, tile)| matches!(tile, Tile::Pane(_)))
-            .map(|(id, _)| *id)
-            .collect()
+    /// Whether this is a tab whose terminal is hidden behind tmux's windows.
+    fn is_gateway(tab: &SessionTab) -> bool {
+        matches!(tab.tmux_role, TmuxRole::Gateway { .. })
+    }
+
+    /// The tmux session in a tab.
+    fn tmux(&self, id: TileId) -> Option<&TmuxView> {
+        self.tmux.get(&self.tab(id)?.id)
+    }
+
+    /// The session that gets the input in a tab: the tab's own or, with
+    /// tmux, the active pane's.
+    fn session(&self, id: TileId) -> Option<&SessionTab> {
+        let tab = self.tab(id)?;
+        let pane = self.tmux.get(&tab.id).and_then(TmuxView::active_pane);
+        Some(pane.unwrap_or(tab))
+    }
+
+    fn session_mut(&mut self, id: TileId) -> Option<&mut SessionTab> {
+        let session = self.session(id)?.id;
+        self.session_by_id(session)
+    }
+
+    fn session_by_id(&mut self, id: u64) -> Option<&mut SessionTab> {
+        self.tabs_mut().find(|tab| tab.id == id)
     }
 
     fn tab(&self, id: TileId) -> Option<&SessionTab> {
@@ -790,30 +832,8 @@ impl RoosteApp {
             })
     }
 
-    fn find_tmux_pane_tile(&self, gateway_tab_id: u64, pane_id: TmuxPaneId) -> Option<TileId> {
-        self.tree
-            .tiles
-            .iter()
-            .find_map(|(tile_id, tile)| match tile {
-                Tile::Pane(tab)
-                    if matches!(
-                        tab.tmux_role,
-                        TmuxRole::Pane {
-                            gateway_tab_id: gw,
-                            pane_id: pid,
-                            ..
-                        } if gw == gateway_tab_id && pid == pane_id
-                    ) =>
-                {
-                    Some(*tile_id)
-                }
-                _ => None,
-            })
-    }
-
     fn has_active_tmux(&self) -> bool {
-        self.tabs()
-            .any(|tab| !matches!(tab.tmux_role, TmuxRole::None))
+        !self.tmux.is_empty()
     }
 
     /// The first visible tab.
@@ -960,236 +980,43 @@ impl RoosteApp {
         id
     }
 
-    /// Reconcile a full `tmux -CC` topology snapshot into `egui_tiles::Tree<SessionTab>`.
-    fn sync_tmux_topology(
-        &mut self,
-        ctx: &egui::Context,
-        gateway_tab_id: u64,
-        session_id: TmuxSessionId,
-        session_name: String,
-        windows: Vec<TmuxWindowSnapshot>,
-    ) {
-        let Some(gateway_tile) = self.find_tile_by_tab_id(gateway_tab_id) else {
-            return;
-        };
-        let Some((sender, request, profile_id)) =
-            self.tree.tiles.get_pane(&gateway_tile).and_then(|gw| {
-                Some((
-                    gw.session_sender()?,
-                    gw.request.clone(),
-                    gw.profile_id.clone(),
-                ))
-            })
-        else {
-            return;
-        };
-
+    /// Show the tmux session's windows and panes, as tmux listed them.
+    fn sync_tmux(&mut self, tab_id: u64, windows: Vec<TmuxWindowSnapshot>) {
         let settings = self.config.settings.clone();
-        let live_panes: Vec<TmuxPaneId> = windows
-            .iter()
-            .flat_map(|w| w.panes.iter().map(|p| p.pane_id))
-            .collect();
-        let dead_tiles: Vec<TileId> = self
-            .tree
-            .tiles
-            .iter()
-            .filter_map(|(tile_id, tile)| match tile {
-                Tile::Pane(tab)
-                    if matches!(
-                        tab.tmux_role,
-                        TmuxRole::Pane {
-                            gateway_tab_id: gw,
-                            pane_id,
-                            ..
-                        } if gw == gateway_tab_id && !live_panes.contains(&pane_id)
-                    ) =>
-                {
-                    Some(*tile_id)
-                }
-                _ => None,
-            })
-            .collect();
-        for tile_id in dead_tiles {
-            self.remove_tab_locally(tile_id);
+        let Some(tile) = self.find_tile_by_tab_id(tab_id) else {
+            return;
+        };
+        let Some(Tile::Pane(tab)) = self.tree.tiles.get(tile) else {
+            return;
+        };
+        let attached = !self.tmux.contains_key(&tab_id);
+        if attached {
+            let Some(sender) = tab.session_sender() else {
+                return;
+            };
+            self.tmux
+                .insert(tab_id, TmuxView::new(sender, tab.view.zoom));
         }
-
-        for win in windows {
-            for pane in &win.panes {
-                if let Some(tile_id) = self.find_tmux_pane_tile(gateway_tab_id, pane.pane_id) {
-                    if let Some(tab) = self.tab_mut(tile_id) {
-                        tab.name =
-                            format!("[tmux:{}] {} ({})", session_name, win.name, pane.pane_id);
-                        if !pane.title.is_empty() {
-                            tab.remote_title = Some(pane.title.clone());
-                        }
-                        if let TmuxRole::Pane {
-                            window_id,
-                            window_name,
-                            session_name: s_name,
-                            sender: s_sender,
-                            cwd,
-                            remote_geom,
-                            ..
-                        } = &mut tab.tmux_role
-                        {
-                            *window_id = win.id;
-                            *window_name = win.name.clone();
-                            *s_name = session_name.clone();
-                            *s_sender = sender.clone();
-                            if !pane.cwd.is_empty() {
-                                *cwd = pane.cwd.clone();
-                            }
-                            *remote_geom = (pane.cols.clamp(1, 1000), pane.rows.clamp(1, 1000));
-                        }
-                    }
-                } else {
-                    let tab = SessionTab::open_tmux_pane(
-                        self.runtime.handle(),
-                        ctx,
-                        gateway_tab_id,
-                        sender.clone(),
-                        session_id,
-                        &session_name,
-                        win.id,
-                        win.name.clone(),
-                        pane.pane_id,
-                        pane.cols,
-                        pane.rows,
-                        pane.title.clone(),
-                        pane.cwd.clone(),
-                        request.clone(),
-                        profile_id.clone(),
-                        &settings,
-                    );
-                    self.add_tab_beside(tab, Some(gateway_tile));
-                }
+        if let Some(tmux) = self.tmux.get_mut(&tab_id) {
+            tmux.sync(tab, windows, &settings);
+            if attached && tab.view.has_focus {
+                tmux.request_focus();
             }
-            if let Some(layout) = &win.layout {
-                self.apply_tmux_window_layout(gateway_tab_id, win.id, layout);
-            }
+        }
+        if attached && let Some(tab) = self.tab_mut(tile) {
+            tab.view.has_focus = false;
         }
     }
 
-    /// Reorganize split containers in `self.tree` when a tmux window has multiple split panes.
-    fn apply_tmux_window_layout(
-        &mut self,
-        gateway_tab_id: u64,
-        window_id: TmuxWindowId,
-        layout: &LayoutNode,
-    ) {
-        let panes = layout.panes();
-        let dead_tiles: Vec<TileId> = self
-            .tree
-            .tiles
-            .iter()
-            .filter_map(|(tile_id, tile)| match tile {
-                Tile::Pane(tab)
-                    if matches!(
-                        tab.tmux_role,
-                        TmuxRole::Pane {
-                            gateway_tab_id: gw,
-                            window_id: wid,
-                            pane_id,
-                            ..
-                        } if gw == gateway_tab_id && wid == window_id && !panes.iter().any(|(p, _)| *p == pane_id)
-                    ) =>
-                {
-                    Some(*tile_id)
-                }
-                _ => None,
-            })
-            .collect();
-        for tile_id in dead_tiles {
-            self.remove_tab_locally(tile_id);
-        }
-
-        for (pane_id, geom) in &panes {
-            if let Some(tile_id) = self.find_tmux_pane_tile(gateway_tab_id, *pane_id)
-                && let Some(tab) = self.tab_mut(tile_id)
-                && let TmuxRole::Pane { remote_geom, .. } = &mut tab.tmux_role
-            {
-                *remote_geom = (geom.cols.clamp(1, 1000), geom.rows.clamp(1, 1000));
+    fn handle_tmux_detached(&mut self, tab_id: u64, reason: Option<String>) {
+        if let Some(tmux) = self.tmux.remove(&tab_id) {
+            let focused = tmux.has_focus();
+            for (_, mut pane) in tmux.panes {
+                pane.close_locally();
             }
-        }
-    }
-
-    fn handle_tmux_notification(&mut self, gateway_tab_id: u64, notification: TmuxNotification) {
-        match notification {
-            TmuxNotification::WindowClose { .. } => {
-                // tmux also sends this when a window is only unlinked from
-                // another session that shares it, so the tabs stay until the
-                // topology refresh the machine queued shows the window is gone.
+            if focused && let Some(tab) = self.session_by_id(tab_id) {
+                tab.view.focus_requested = true;
             }
-            TmuxNotification::PaneExited { pane } => {
-                if let Some(tile_id) = self.find_tmux_pane_tile(gateway_tab_id, pane) {
-                    self.remove_tab_locally(tile_id);
-                }
-            }
-            TmuxNotification::WindowRenamed { window, name } => {
-                let ids = self.tab_ids();
-                for tile_id in ids {
-                    if let Some(tab) = self.tab_mut(tile_id)
-                        && let TmuxRole::Pane {
-                            gateway_tab_id: gw,
-                            window_id: wid,
-                            pane_id,
-                            window_name,
-                            session_name,
-                            ..
-                        } = &mut tab.tmux_role
-                        && *gw == gateway_tab_id
-                        && *wid == window
-                    {
-                        *window_name = name.clone();
-                        tab.name = format!("[tmux:{session_name}] {} ({})", name, pane_id);
-                    }
-                }
-            }
-            TmuxNotification::LayoutChange { window, layout, .. } => {
-                self.apply_tmux_window_layout(gateway_tab_id, window, &layout);
-            }
-            TmuxNotification::Pause { pane } => {
-                if let Some(tile_id) = self.find_tmux_pane_tile(gateway_tab_id, pane)
-                    && let Some(tab) = self.tab_mut(tile_id)
-                    && let TmuxRole::Pane { paused, .. } = &mut tab.tmux_role
-                {
-                    *paused = true;
-                }
-            }
-            TmuxNotification::Continue { pane } => {
-                if let Some(tile_id) = self.find_tmux_pane_tile(gateway_tab_id, pane)
-                    && let Some(tab) = self.tab_mut(tile_id)
-                    && let TmuxRole::Pane { paused, .. } = &mut tab.tmux_role
-                {
-                    *paused = false;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn handle_tmux_detached(&mut self, gateway_tab_id: u64, reason: Option<String>) {
-        let to_remove: Vec<TileId> = self
-            .tree
-            .tiles
-            .iter()
-            .filter_map(|(tile_id, tile)| match tile {
-                Tile::Pane(tab)
-                    if matches!(
-                        tab.tmux_role,
-                        TmuxRole::Pane {
-                            gateway_tab_id: gw,
-                            ..
-                        } if gw == gateway_tab_id
-                    ) =>
-                {
-                    Some(*tile_id)
-                }
-                _ => None,
-            })
-            .collect();
-        for tile_id in to_remove {
-            self.remove_tab_locally(tile_id);
         }
         let msg = match reason {
             Some(r) if !r.is_empty() => format!("Detached from tmux session ({r})."),
@@ -1214,12 +1041,9 @@ impl RoosteApp {
         for (group, &tab) in &selected {
             if let Some(&old) = self.selected_tabs.get(group)
                 && old != tab
-                && self
-                    .tree
-                    .tiles
-                    .get_pane(&old)
-                    .is_some_and(|t| t.view.has_focus)
-                && let Some(new) = self.tab_mut(tab)
+                && let Some(from) = self.session_mut(old)
+                && std::mem::take(&mut from.view.has_focus)
+                && let Some(new) = self.session_mut(tab)
             {
                 new.view.focus_requested = true;
             }
@@ -1236,24 +1060,25 @@ impl RoosteApp {
         }
     }
 
-    fn remove_tab_locally(&mut self, id: TileId) {
-        if let Some(tab) = self.tab_mut(id) {
-            tab.close_locally();
-        }
+    fn close_tab(&mut self, id: TileId) {
+        let Some(tab) = self.tab_mut(id) else {
+            return;
+        };
+        tab.close();
+        let tab_id = tab.id;
+        let gateway = Self::is_gateway(tab);
         self.tree.remove_recursively(id);
+        if gateway {
+            self.handle_tmux_detached(tab_id, None);
+        }
     }
 
-    fn close_tab(&mut self, id: TileId) {
-        let gateway_to_clean =
-            self.tree.tiles.get_pane(&id).and_then(|tab| {
-                matches!(tab.tmux_role, TmuxRole::Gateway { .. }).then_some(tab.id)
-            });
-        if let Some(tab) = self.tab_mut(id) {
-            tab.close();
-        }
-        self.tree.remove_recursively(id);
-        if let Some(gw_id) = gateway_to_clean {
-            self.handle_tmux_detached(gw_id, None);
+    /// Close a tmux window or pane, asking first if the settings say so.
+    fn request_close_tmux(&mut self, tab_id: u64, target: TmuxTarget) {
+        if self.config.settings.confirm_close {
+            self.dialog = Some(Dialog::CloseTmux(tab_id, target));
+        } else if let Some(tmux) = self.tmux.get(&tab_id) {
+            tmux.close(target);
         }
     }
 
@@ -1332,16 +1157,8 @@ impl RoosteApp {
         }
     }
 
-    /// A new tab connecting like `id`, in the same tab group (or a new tmux window).
+    /// A new tab connecting like `id`, in the same tab group.
     fn duplicate_tab(&mut self, id: TileId) {
-        if let Some(Tile::Pane(tab)) = self.tree.tiles.get(id)
-            && let TmuxRole::Pane { sender, cwd, .. } = &tab.tmux_role
-        {
-            sender.send(SessionCommand::TmuxAction(TmuxClientAction::NewWindow {
-                cwd: (!cwd.is_empty()).then(|| cwd.clone()),
-            }));
-            return;
-        }
         let settings = self.config.settings.clone();
         if let Some(tab) = self
             .tree
@@ -1360,28 +1177,10 @@ impl RoosteApp {
         }
     }
 
-    /// Open a copy of tab `active` beside its tab group (or split the remote tmux pane).
+    /// Open a copy of tab `active` beside its tab group (or split the active tmux pane).
     fn split_tab(&mut self, active: TileId, dir: LinearDir) {
-        if let Some(Tile::Pane(tab)) = self.tree.tiles.get(active)
-            && let TmuxRole::Pane {
-                sender,
-                pane_id,
-                cwd,
-                ..
-            } = &tab.tmux_role
-        {
-            let cwd_opt = (!cwd.is_empty()).then(|| cwd.clone());
-            let action = match dir {
-                LinearDir::Horizontal => TmuxClientAction::SplitHorizontal {
-                    pane: *pane_id,
-                    cwd: cwd_opt,
-                },
-                LinearDir::Vertical => TmuxClientAction::SplitVertical {
-                    pane: *pane_id,
-                    cwd: cwd_opt,
-                },
-            };
-            sender.send(SessionCommand::TmuxAction(action));
+        if let Some(tmux) = self.tmux(active) {
+            tmux.split(dir == LinearDir::Horizontal);
             return;
         }
 
@@ -1430,13 +1229,13 @@ impl RoosteApp {
             TabMenuAction::Record => self.toggle_recording(id),
             TabMenuAction::RunScript(name) => {
                 if let Some(dir) = self.scripts_dir()
-                    && let Some(tab) = self.tab_mut(id)
+                    && let Some(tab) = self.session_mut(id)
                 {
                     tab.run_script(&dir.join(name));
                 }
             }
             TabMenuAction::StopScript => {
-                if let Some(tab) = self.tab_mut(id) {
+                if let Some(tab) = self.session_mut(id) {
                     tab.stop_script();
                 }
             }
@@ -1447,37 +1246,19 @@ impl RoosteApp {
                 }
             }
             TabMenuAction::TmuxNewWindow => {
-                let sender = self.tab(id).and_then(|tab| tab.session_sender());
-                if let Some(sender) = sender {
-                    let cwd = self.tab(id).and_then(|tab| match &tab.tmux_role {
-                        TmuxRole::Pane { cwd, .. } if !cwd.is_empty() => Some(cwd.clone()),
-                        _ => None,
-                    });
-                    sender.send(SessionCommand::TmuxAction(TmuxClientAction::NewWindow {
-                        cwd,
-                    }));
+                if let Some(tmux) = self.tmux(id) {
+                    tmux.new_window();
                 }
             }
             TabMenuAction::TmuxDetach => {
-                if let Some(tab) = self.tab_mut(id)
-                    && let Some(sender) = tab.session_sender()
-                {
-                    sender.send(SessionCommand::ExitTmuxControlMode { force: false });
+                if let Some(tmux) = self.tmux(id) {
+                    tmux.detach();
                 }
             }
             TabMenuAction::TmuxSyncPanes => {
-                let sync_target = self.tab(id).and_then(|tab| match &tab.tmux_role {
-                    TmuxRole::Pane {
-                        sender, window_id, ..
-                    } => Some((sender.clone(), *window_id)),
-                    _ => None,
-                });
-                if let Some((sender, window_id)) = sync_target {
-                    sender.send(SessionCommand::TmuxAction(
-                        TmuxClientAction::ToggleSyncPanes { window: window_id },
-                    ));
+                if let Some(window) = self.tmux(id).and_then(TmuxView::toggle_sync_panes) {
                     self.notify(
-                        format!("Toggled synchronize-panes on tmux window {window_id}."),
+                        format!("Toggled synchronize-panes in the tmux window {window}."),
                         false,
                     );
                 }
@@ -1494,14 +1275,16 @@ impl RoosteApp {
         } else {
             rooste_core::expand_tilde(log_dir)
         };
-        let Some(tab) = self.tab_mut(id) else { return };
+        let Some(tab) = self.session_mut(id) else {
+            return;
+        };
         if tab.log.is_some() {
             tab.stop_log();
             return;
         }
         let suggested = dir.join(crate::tab::log_file_name(&tab.name));
-        let ctx = tab.ctx.clone();
-        self.log_target = Some(id);
+        let (ctx, session) = (tab.ctx.clone(), tab.id);
+        self.log_target = Some(session);
         self.picker.open(
             &ctx,
             PickId::SessionLog,
@@ -1518,14 +1301,16 @@ impl RoosteApp {
         } else {
             rooste_core::expand_tilde(log_dir)
         };
-        let Some(tab) = self.tab_mut(id) else { return };
+        let Some(tab) = self.session_mut(id) else {
+            return;
+        };
         if tab.recording.is_some() {
             tab.stop_recording();
             return;
         }
         let suggested = dir.join(crate::recording::recording_file_name(&tab.name));
-        let ctx = tab.ctx.clone();
-        self.recording_target = Some(id);
+        let (ctx, session) = (tab.ctx.clone(), tab.id);
+        self.recording_target = Some(session);
         self.picker.open(
             &ctx,
             PickId::SessionRecording,
@@ -1566,7 +1351,7 @@ impl RoosteApp {
         self.broadcast = !self.broadcast;
         let count = self
             .tabs()
-            .filter(|t| t.state == TabState::Connected)
+            .filter(|t| t.state == TabState::Connected && !Self::is_gateway(t))
             .count();
         if self.broadcast {
             self.notify(
@@ -1610,7 +1395,7 @@ impl RoosteApp {
             Command::RunScript(name) => {
                 if let Some(dir) = self.scripts_dir()
                     && let Some(id) = self.active_tab_id()
-                    && let Some(tab) = self.tab_mut(id)
+                    && let Some(tab) = self.session_mut(id)
                 {
                     tab.run_script(&dir.join(name));
                 }
@@ -1623,14 +1408,14 @@ impl RoosteApp {
             }
             Command::Find => {
                 if let Some(id) = self.active_tab_id()
-                    && let Some(tab) = self.tab_mut(id)
+                    && let Some(tab) = self.session_mut(id)
                 {
                     tab.open_find();
                 }
             }
             Command::ZoomIn | Command::ZoomOut | Command::ResetZoom => {
                 if let Some(id) = self.active_tab_id()
-                    && let Some(tab) = self.tab_mut(id)
+                    && let Some(tab) = self.session_mut(id)
                 {
                     match command {
                         Command::ZoomIn => tab.view.zoom_in(),
@@ -1640,17 +1425,8 @@ impl RoosteApp {
                 }
             }
             Command::TmuxNewWindow => {
-                if let Some(id) = self.active_tab_id()
-                    && let Some(tab) = self.tab_mut(id)
-                    && let Some(sender) = tab.session_sender()
-                {
-                    let cwd = match &tab.tmux_role {
-                        TmuxRole::Pane { cwd, .. } if !cwd.is_empty() => Some(cwd.clone()),
-                        _ => None,
-                    };
-                    sender.send(SessionCommand::TmuxAction(TmuxClientAction::NewWindow {
-                        cwd,
-                    }));
+                if let Some(id) = self.active_tab_id() {
+                    self.tab_menu_action(id, TabMenuAction::TmuxNewWindow);
                 }
             }
             Command::TmuxDetach => {
@@ -1761,13 +1537,13 @@ impl RoosteApp {
         self.picker.poll();
         if let Some(path) = self.picker.take(PickId::SessionLog)
             && let Some(id) = self.log_target.take()
-            && let Some(tab) = self.tab_mut(id)
+            && let Some(tab) = self.session_by_id(id)
         {
             tab.start_log(&path);
         }
         if let Some(path) = self.picker.take(PickId::SessionRecording)
             && let Some(id) = self.recording_target.take()
-            && let Some(tab) = self.tab_mut(id)
+            && let Some(tab) = self.session_by_id(id)
         {
             tab.start_recording(&path);
         }
@@ -1783,103 +1559,7 @@ impl RoosteApp {
         self.ctx.get_or_insert_with(|| ctx.clone());
         self.update_result();
 
-        // Session events and tab actions.
-        for id in self.tab_ids() {
-            let actions = match self.tab_mut(id) {
-                Some(tab) => {
-                    tab.poll(&ctx);
-                    tab.take_actions()
-                }
-                None => continue,
-            };
-            for action in actions {
-                match action {
-                    TabAction::EnableLegacy { profile_id } => {
-                        if let Some(profile) = profile_id
-                            .and_then(|id| self.config.profiles.iter_mut().find(|p| p.id == id))
-                        {
-                            profile.allow_legacy = true;
-                            self.save_config();
-                        }
-                    }
-                    TabAction::Notify { text, error } => self.notify(text, error),
-                    TabAction::RememberDownloadFolder(dir) => {
-                        self.config.settings.last_download_to = dir.display().to_string();
-                        self.save_config();
-                        let settings = self.config.settings.clone();
-                        for (_, tile) in self.tree.tiles.iter_mut() {
-                            if let Tile::Pane(tab) = tile {
-                                tab.apply_settings(&settings);
-                            }
-                        }
-                    }
-                    TabAction::SavePassword {
-                        profile_id,
-                        password,
-                    } => {
-                        if let Err(e) = self.secrets.set(&profile_id, &password) {
-                            self.notify(e, true);
-                        }
-                    }
-                    TabAction::TmuxTopologySynced {
-                        gateway_tab_id,
-                        session_id,
-                        session_name,
-                        windows,
-                    } => {
-                        self.sync_tmux_topology(
-                            &ctx,
-                            gateway_tab_id,
-                            session_id,
-                            session_name,
-                            windows,
-                        );
-                    }
-                    TabAction::TmuxPaneOutput {
-                        gateway_tab_id,
-                        pane_id,
-                        bytes,
-                    } => {
-                        if let Some(tile_id) = self.find_tmux_pane_tile(gateway_tab_id, pane_id)
-                            && let Some(tab) = self.tab_mut(tile_id)
-                        {
-                            tab.receive_tmux_output(&bytes);
-                        }
-                    }
-                    TabAction::TmuxNotification {
-                        gateway_tab_id,
-                        notification,
-                    } => {
-                        self.handle_tmux_notification(gateway_tab_id, notification);
-                    }
-                    TabAction::TmuxPaneMetadata {
-                        gateway_tab_id,
-                        pane_id,
-                        title,
-                        cwd,
-                    } => {
-                        if let Some(tile_id) = self.find_tmux_pane_tile(gateway_tab_id, pane_id)
-                            && let Some(tab) = self.tab_mut(tile_id)
-                        {
-                            if !title.is_empty() {
-                                tab.remote_title = Some(title);
-                            }
-                            if let TmuxRole::Pane { cwd: pane_cwd, .. } = &mut tab.tmux_role
-                                && !cwd.is_empty()
-                            {
-                                *pane_cwd = cwd;
-                            }
-                        }
-                    }
-                    TabAction::TmuxDetached {
-                        gateway_tab_id,
-                        reason,
-                    } => {
-                        self.handle_tmux_detached(gateway_tab_id, reason);
-                    }
-                }
-            }
-        }
+        self.poll_sessions(&ctx);
 
         self.menu_bar(ui);
         self.update_banner_ui(ui);
@@ -1916,22 +1596,23 @@ impl RoosteApp {
                         close_requests: Vec::new(),
                         menu_actions: Vec::new(),
                         scripts_dir: self.scripts_dir(),
+                        tmux: BTreeMap::new(),
+                        tmux_close: Vec::new(),
                         terminal_focused: self.tabs().any(|tab| tab.view.has_focus),
                         new_tab: false,
                     };
                     let broadcast = self.broadcast;
-                    for (_, tile) in self.tree.tiles.iter_mut() {
-                        if let Tile::Pane(tab) = tile {
-                            let is_tmux_gw = matches!(tab.tmux_role, TmuxRole::Gateway { .. });
-                            tab.broadcast =
-                                broadcast && tab.state == TabState::Connected && !is_tmux_gw;
-                        }
+                    for tab in self.tabs_mut() {
+                        tab.broadcast =
+                            broadcast && tab.state == TabState::Connected && !Self::is_gateway(tab);
                     }
                     crate::terminal_view::set_focus_pending(
                         ui.ctx(),
                         self.tabs().any(|tab| tab.view.focus_requested),
                     );
+                    behavior.tmux = std::mem::take(&mut self.tmux);
                     self.tree.ui(&mut behavior, ui);
+                    self.tmux = std::mem::take(&mut behavior.tmux);
                     self.follow_tab_switches();
                     self.deliver_broadcast();
                     if behavior.new_tab {
@@ -1939,6 +1620,9 @@ impl RoosteApp {
                     }
                     for id in behavior.close_requests {
                         self.request_close(id);
+                    }
+                    for (tab, target) in behavior.tmux_close {
+                        self.request_close_tmux(tab, target);
                     }
                     for (id, action) in behavior.menu_actions {
                         self.tab_menu_action(id, action);
@@ -1951,25 +1635,104 @@ impl RoosteApp {
         self.update_window_title(&ctx);
     }
 
+    /// Act on session events and on what tabs ask for.
+    fn poll_sessions(&mut self, ctx: &egui::Context) {
+        // First the connections, which bring the output of their tmux panes.
+        for gateways in [true, false] {
+            let mut actions = Vec::new();
+            for tab in self.tabs_mut() {
+                if matches!(tab.tmux_role, TmuxRole::Pane { .. }) != gateways {
+                    tab.poll(ctx);
+                    actions.append(&mut tab.take_actions());
+                }
+            }
+            for action in actions {
+                self.tab_action(action);
+            }
+        }
+    }
+
+    fn tab_action(&mut self, action: TabAction) {
+        match action {
+            TabAction::EnableLegacy { profile_id } => {
+                if let Some(profile) =
+                    profile_id.and_then(|id| self.config.profiles.iter_mut().find(|p| p.id == id))
+                {
+                    profile.allow_legacy = true;
+                    self.save_config();
+                }
+            }
+            TabAction::Notify { text, error } => self.notify(text, error),
+            TabAction::RememberDownloadFolder(dir) => {
+                self.config.settings.last_download_to = dir.display().to_string();
+                self.save_config();
+                let settings = self.config.settings.clone();
+                for tab in self.tabs_mut() {
+                    tab.apply_settings(&settings);
+                }
+            }
+            TabAction::SavePassword {
+                profile_id,
+                password,
+            } => {
+                if let Err(e) = self.secrets.set(&profile_id, &password) {
+                    self.notify(e, true);
+                }
+            }
+            TabAction::TmuxTopologySynced {
+                gateway_tab_id,
+                windows,
+            } => self.sync_tmux(gateway_tab_id, windows),
+            TabAction::TmuxPaneOutput {
+                gateway_tab_id,
+                pane_id,
+                bytes,
+            } => {
+                if let Some(tmux) = self.tmux.get_mut(&gateway_tab_id)
+                    && let Some(pane) = tmux.panes.get_mut(&pane_id)
+                {
+                    pane.receive_tmux_output(&bytes);
+                }
+            }
+            TabAction::TmuxNotification {
+                gateway_tab_id,
+                notification,
+            } => {
+                if let Some(tile) = self.find_tile_by_tab_id(gateway_tab_id)
+                    && let Some(Tile::Pane(tab)) = self.tree.tiles.get(tile)
+                    && let Some(tmux) = self.tmux.get_mut(&gateway_tab_id)
+                {
+                    tmux.notify(tab, notification);
+                }
+            }
+            TabAction::TmuxPaneMetadata {
+                gateway_tab_id,
+                pane_id,
+                title,
+                cwd,
+            } => {
+                if let Some(tmux) = self.tmux.get_mut(&gateway_tab_id) {
+                    tmux.metadata(pane_id, &title, &cwd);
+                }
+            }
+            TabAction::TmuxDetached {
+                gateway_tab_id,
+                reason,
+            } => self.handle_tmux_detached(gateway_tab_id, reason),
+        }
+    }
+
     /// Send input typed in broadcasting tabs to every connected tab.
     fn deliver_broadcast(&mut self) {
         let mut input = Vec::new();
-        for (_, tile) in self.tree.tiles.iter_mut() {
-            if let Tile::Pane(tab) = tile {
-                if !matches!(tab.tmux_role, TmuxRole::Gateway { .. }) {
-                    input.append(&mut tab.outbox);
-                } else {
-                    tab.outbox.clear();
-                }
-            }
+        for tab in self.tabs_mut() {
+            input.append(&mut tab.outbox);
         }
         if input.is_empty() {
             return;
         }
-        for (_, tile) in self.tree.tiles.iter_mut() {
-            if let Tile::Pane(tab) = tile
-                && !matches!(tab.tmux_role, TmuxRole::Gateway { .. })
-            {
+        for tab in self.tabs_mut() {
+            if !Self::is_gateway(tab) {
                 tab.send_input(input.clone());
             }
         }
@@ -2019,7 +1782,7 @@ impl RoosteApp {
                     }
                     let logging = self
                         .active_tab_id()
-                        .and_then(|id| self.tree.tiles.get_pane(&id))
+                        .and_then(|id| self.session(id))
                         .is_some_and(|tab| tab.log.is_some());
                     let log_label = if logging {
                         "Stop logging"
@@ -2035,7 +1798,7 @@ impl RoosteApp {
                     }
                     let recording = self
                         .active_tab_id()
-                        .and_then(|id| self.tree.tiles.get_pane(&id))
+                        .and_then(|id| self.session(id))
                         .is_some_and(|tab| tab.recording.is_some());
                     let record_label = if recording {
                         "Stop recording"
@@ -2344,10 +2107,7 @@ impl RoosteApp {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         // Host keys and prompts from sessions take priority.
-        for id in self.tab_ids() {
-            let Some(tab) = self.tab_mut(id) else {
-                continue;
-            };
+        for tab in self.tabs_mut() {
             if let Some(key) = tab.pending_host_key().cloned() {
                 match dialogs::host_key(ctx, &key) {
                     Decision::Accept(()) => tab.answer_host_key(true),
@@ -2434,17 +2194,38 @@ impl RoosteApp {
             }
             Dialog::CloseTab(id) => {
                 let id = *id;
-                match dialogs::confirm(
-                    ctx,
-                    "close-tab",
-                    "Close tab",
-                    "This tab has an active connection. Close it?",
-                    "Close",
-                ) {
+                let text = if self.tmux(id).is_some() {
+                    "Close this connection? The tmux session keeps running on the server."
+                } else {
+                    "This tab has an active connection. Close it?"
+                };
+                match dialogs::confirm(ctx, "close-tab", "Close tab", text, "Close") {
                     Decision::Pending => true,
                     Decision::Cancel => false,
                     Decision::Accept(()) => {
                         self.close_tab(id);
+                        false
+                    }
+                }
+            }
+            Dialog::CloseTmux(tab, target) => {
+                let (title, text) = match target {
+                    TmuxTarget::Window(_) => (
+                        "Close window",
+                        "Close this tmux window? Everything running in it on the server ends.",
+                    ),
+                    TmuxTarget::Pane(_) => (
+                        "Close pane",
+                        "Close this tmux pane? What is running in it on the server ends.",
+                    ),
+                };
+                match dialogs::confirm(ctx, "close-tmux", title, text, "Close") {
+                    Decision::Pending => self.tmux.contains_key(tab),
+                    Decision::Cancel => false,
+                    Decision::Accept(()) => {
+                        if let Some(tmux) = self.tmux.get(tab) {
+                            tmux.close(*target);
+                        }
                         false
                     }
                 }
@@ -2562,10 +2343,7 @@ impl RoosteApp {
     }
 
     fn update_window_title(&mut self, ctx: &egui::Context) {
-        let title = match self
-            .active_tab_id()
-            .and_then(|id| self.tree.tiles.get_pane(&id))
-        {
+        let title = match self.active_tab_id().and_then(|id| self.session(id)) {
             Some(tab) => format!(
                 "{} — Rooste SSH",
                 tab.remote_title.clone().unwrap_or_else(|| tab.name.clone())

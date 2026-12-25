@@ -33,9 +33,17 @@ All notable changes are listed here. The format follows
 - The file panel lists sizes in a column and has a compact toolbar with icons.
 - Tabs show their state (connected, connecting, ended) with a mark before the name. With a split,
   the tab you are typing in has bright text and the others are dimmed.
+- tmux: a session now stays inside the tab of its connection, with its windows in a row below the
+  tabs and their panes as real splits, instead of one tab per pane. Drag the line between two panes
+  to resize them, and right-click a window to rename, split, zoom or close it. Closing the tab
+  detaches from tmux; closing a window asks first.
 
 ### Fixed
 
+- tmux: attaching to a running session shows its panes as they are, with empty lines and the cursor
+  in the right place, also when a full-screen program is running.
+- tmux: the file panel works, and starts in the active pane's folder.
+- tmux: programs no longer get a second answer when they ask the terminal something.
 - Screen readers: the key type and tunnel type lists have names.
 
 ## [0.6.1] - 2026-12-10

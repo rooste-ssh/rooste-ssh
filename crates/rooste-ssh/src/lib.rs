@@ -17,6 +17,7 @@ pub mod session;
 pub mod tab;
 pub mod terminal_view;
 pub mod theme;
+pub mod tmux;
 pub mod tools;
 pub mod update;
 pub mod widgets;

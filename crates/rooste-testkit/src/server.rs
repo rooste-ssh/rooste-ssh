@@ -32,6 +32,7 @@ use russh::{Channel, ChannelId, ChannelOpenFailure, Preferred, Pty};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
+use crate::tmux::FakeTmux;
 use crate::{TEST_CODE, TEST_PASSWORD, TEST_USER, private_key, public_key};
 
 /// A running in-process SSH server. Stops when dropped.
@@ -43,6 +44,7 @@ pub struct TestServer {
     sessions: Arc<Mutex<Vec<server::Handle>>>,
     sftp_root: tempfile::TempDir,
     x11_replies: Arc<Mutex<Vec<Vec<u8>>>>,
+    tmux_commands: Arc<Mutex<Vec<String>>>,
 }
 
 impl TestServer {
@@ -99,6 +101,8 @@ impl TestServer {
         let tracked = sessions.clone();
         let x11_replies: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
         let x11_log = x11_replies.clone();
+        let tmux_commands: Arc<Mutex<Vec<String>>> = Arc::default();
+        let tmux_log = tmux_commands.clone();
         let task = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 let config = config.clone();
@@ -113,6 +117,7 @@ impl TestServer {
                     interactive,
                     interactive_step: 0,
                     x11_replies: x11_replies.clone(),
+                    tmux_commands: tmux_commands.clone(),
                 };
                 let tracked = tracked.clone();
                 tokio::spawn(async move {
@@ -133,7 +138,16 @@ impl TestServer {
             sessions,
             sftp_root,
             x11_replies: x11_log,
+            tmux_commands: tmux_log,
         }
+    }
+
+    /// The commands the fake `tmux -CC` was given.
+    pub fn tmux_commands(&self) -> Vec<String> {
+        self.tmux_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// What the client's X display answered on forwarded X11 connections.
@@ -177,9 +191,12 @@ struct FakeShell {
     cols: u32,
     rows: u32,
     line: Vec<u8>,
+    /// Running in place of the shell.
+    tmux: Option<FakeTmux>,
 }
 
 struct ShellHandler {
+    tmux_commands: Arc<Mutex<Vec<String>>>,
     authorized: Arc<[PublicKey]>,
     user: String,
     shells: HashMap<ChannelId, FakeShell>,
@@ -242,6 +259,11 @@ impl ShellHandler {
     ) -> Result<(), russh::Error> {
         let shell = self.shells.entry(channel).or_default();
         let line = line.trim();
+        if line.starts_with("tmux ") {
+            let (tmux, hello) = FakeTmux::attach();
+            shell.tmux = Some(tmux);
+            return session.data(channel, hello.into_bytes());
+        }
         if let Some(code) = line.strip_prefix("exit") {
             let code = code.trim().parse().unwrap_or(0);
             session.exit_status_request(channel, code)?;
@@ -582,6 +604,25 @@ impl server::Handler for ShellHandler {
             return Ok(());
         }
         for &byte in data {
+            let shell = self.shells.entry(channel).or_default();
+            if let Some(tmux) = &mut shell.tmux {
+                if byte != b'\n' {
+                    shell.line.push(byte);
+                    continue;
+                }
+                let line = String::from_utf8_lossy(&std::mem::take(&mut shell.line)).into_owned();
+                let (mut reply, exits) = tmux.command(&line);
+                if exits {
+                    shell.tmux = None;
+                    reply.push_str("$ ");
+                }
+                self.tmux_commands
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(line);
+                session.data(channel, reply.into_bytes())?;
+                continue;
+            }
             if byte == b'\r' || byte == b'\n' {
                 let shell = self.shells.entry(channel).or_default();
                 let line = String::from_utf8_lossy(&std::mem::take(&mut shell.line)).into_owned();

@@ -16,6 +16,7 @@ mod echo;
 mod server;
 mod sftp;
 mod telnet;
+mod tmux;
 
 use std::io::{self, BufRead, BufReader};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};

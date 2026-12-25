@@ -434,7 +434,7 @@ impl ProfileEditor {
                 )
                 .on_hover_text(
                     "Run `tmux -u -CC new-session -A -s <session>` automatically \
-                         so remote tmux windows and splits open as native tabs and panes.",
+                         so the tab shows the remote tmux windows and their panes.",
                 );
             });
             if p.tmux_auto_attach {
