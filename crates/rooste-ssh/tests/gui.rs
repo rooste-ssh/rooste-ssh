@@ -2014,3 +2014,161 @@ fn command_palette_arrow_keys() {
     let notice = harness.state().notice.as_ref().expect("the import reports");
     assert!(notice.text.contains("ssh/config"), "{}", notice.text);
 }
+
+/// A harness with one tab attached to the test server's fake tmux.
+fn attached_to_tmux(f: &Fixture) -> Harness<'static, RoosteApp> {
+    let mut config = Config::default();
+    config.profiles.push(Profile {
+        key_file: Some(rooste_testkit::key_path("id_ed25519")),
+        tmux_auto_attach: true,
+        ..f.profile("web")
+    });
+    let mut harness = harness(f.app(config));
+    let ctx = harness.ctx.clone();
+    let id = harness.state().config.profiles[0].id.clone();
+    harness.state_mut().connect_profile(&ctx, &id);
+    wait_for(&mut harness, "the tmux panes", |app| {
+        app.tabs()
+            .filter(|t| t.terminal.screen_text().contains("this is pane"))
+            .count()
+            == 3
+    });
+    settle(&mut harness);
+    harness
+}
+
+fn wait_for_tmux(harness: &mut Harness<'_, RoosteApp>, f: &Fixture, command: &str) {
+    let server = f.server.as_ref().unwrap();
+    wait_for(harness, command, |_| {
+        server
+            .tmux_commands()
+            .iter()
+            .any(|c| c.starts_with(command))
+    });
+}
+
+fn focused_pane(app: &RoosteApp) -> String {
+    app.tabs()
+        .filter(|t| t.view.has_focus)
+        .map(|t| {
+            t.terminal
+                .screen_text()
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[test]
+fn tmux_windows_are_inside_their_tab() {
+    let f = Fixture::with_server();
+    let mut harness = attached_to_tmux(&f);
+    // One tab, with a row of windows; the first one gets the input.
+    let panes = |app: &RoosteApp| app.tree.tiles.tiles().filter(|t| t.is_pane()).count();
+    assert_eq!(panes(harness.state()), 1);
+    harness.get_by_label("Window shell");
+    assert_eq!(focused_pane(harness.state()), "this is pane 1");
+    wait_for_tmux(&mut harness, &f, "refresh-client -C ");
+
+    // The cursor is where tmux says, below the first line.
+    let pane = harness.state().tabs().find(|t| t.view.has_focus).unwrap();
+    assert_eq!(pane.terminal.screen().cursor, Some((0, 1)));
+
+    click(&mut harness, "Window logs");
+    wait_for_tmux(&mut harness, &f, "select-window -t @2");
+    assert_eq!(focused_pane(harness.state()), "this is pane 2");
+    harness.event(egui::Event::Text("x".into()));
+    wait_for_tmux(&mut harness, &f, "send-keys -t %2");
+
+    // Clicking the pane on the right makes it the active one.
+    let right = harness.query_all_by_label("Terminal").last().unwrap();
+    right.hover();
+    settle(&mut harness);
+    harness
+        .query_all_by_label("Terminal")
+        .last()
+        .unwrap()
+        .click();
+    settle(&mut harness);
+    wait_for_tmux(&mut harness, &f, "select-pane -t %3");
+    assert_eq!(focused_pane(harness.state()), "this is pane 3");
+
+    // "Split" splits that pane instead of connecting again.
+    click(&mut harness, "Split the tab right");
+    wait_for_tmux(&mut harness, &f, "split-window -h -t %3");
+    assert_eq!(panes(harness.state()), 1);
+}
+
+#[test]
+fn tmux_windows_can_be_renamed_and_closed() {
+    let f = Fixture::with_server();
+    let mut harness = attached_to_tmux(&f);
+    harness.get_by_label("Window logs").hover();
+    settle(&mut harness);
+    harness.get_by_label("Window logs").click_secondary();
+    settle(&mut harness);
+    click(&mut harness, "Rename…");
+    settle(&mut harness);
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.get_by_label("Window name").type_text("web");
+    settle(&mut harness);
+    harness.key_press(egui::Key::Enter);
+    wait_for_tmux(&mut harness, &f, "rename-window -t @2");
+    wait_for(&mut harness, "the new name", |app| {
+        app.tmux
+            .values()
+            .any(|tmux| tmux.windows.iter().any(|w| w.name.contains("web")))
+    });
+
+    // Closing asks first, and only then ends the window.
+    click(&mut harness, "Close window shell");
+    let server = f.server.as_ref().unwrap();
+    let killed = || {
+        server
+            .tmux_commands()
+            .iter()
+            .any(|c| c.starts_with("kill-"))
+    };
+    assert!(!killed());
+    click(&mut harness, "Close");
+    wait_for_tmux(&mut harness, &f, "kill-window -t @1");
+    wait_for(&mut harness, "the window to go", |app| {
+        app.tmux.values().all(|tmux| tmux.windows.len() == 1)
+    });
+}
+
+#[test]
+fn detaching_from_tmux_leaves_the_shell() {
+    let f = Fixture::with_server();
+    let mut harness = attached_to_tmux(&f);
+    click(&mut harness, "Detach");
+    wait_for(&mut harness, "the shell", |app| {
+        app.tmux.is_empty() && screen_text(app).trim_end().ends_with('$')
+    });
+    settle(&mut harness);
+    assert_eq!(harness.state().tabs().count(), 1);
+    let tab = first_tab(harness.state()).unwrap();
+    assert_eq!(tab.state, TabState::Connected);
+    assert!(tab.view.has_focus);
+}
+
+#[test]
+fn files_open_beside_tmux() {
+    let f = Fixture::with_server();
+    std::fs::write(
+        f.server.as_ref().unwrap().sftp_root().join("notes.txt"),
+        "x",
+    )
+    .unwrap();
+    let mut harness = attached_to_tmux(&f);
+    click(&mut harness, "Show or hide files");
+    wait_for(&mut harness, "the file list", |app| {
+        app.tabs()
+            .filter_map(|t| t.files.as_ref())
+            .any(|files| files.entries.iter().any(|e| e.name == "notes.txt"))
+    });
+}

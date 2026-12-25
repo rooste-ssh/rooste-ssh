@@ -235,12 +235,6 @@ pub enum SessionCommand {
         cols: u16,
         rows: u16,
     },
-    /// Resize an individual `tmux -CC` pane (`resize-pane -t %id -x <cols> -y <rows>`).
-    TmuxResizePane {
-        pane_id: TmuxPaneId,
-        cols: u16,
-        rows: u16,
-    },
     /// Execute a structured `tmux -CC` client action (new window, split, kill, etc.).
     TmuxAction(TmuxClientAction),
     /// Detach cleanly from `tmux -CC` (`force: false`) or force-exit (`force: true`).
@@ -538,25 +532,6 @@ async fn handle_tmux_command<T: Transport>(
                 write_raw_text(
                     transport,
                     &format!("refresh-client -C {}x{}\n", client_size.0, client_size.1),
-                )
-                .await?;
-            }
-        }
-        SessionCommand::TmuxResizePane {
-            pane_id,
-            cols,
-            rows,
-        } => {
-            if let Some(machine) = tmux.as_mut().filter(|m| m.is_ready()) {
-                machine.register_user_command();
-                write_raw_text(
-                    transport,
-                    &format!(
-                        "resize-pane -t {} -x {} -y {}\n",
-                        pane_id,
-                        cols.max(2),
-                        rows.max(2)
-                    ),
                 )
                 .await?;
             }

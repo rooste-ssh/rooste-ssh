@@ -24,9 +24,9 @@ pub struct ViewOutput {
 }
 
 /// Gap between the terminal text and the edges of its area.
-const PADDING: f32 = 6.0;
+pub(crate) const PADDING: f32 = 6.0;
 /// Room for the scrollbar at the terminal's right edge.
-const SCROLLBAR_WIDTH: f32 = 12.0;
+pub(crate) const SCROLLBAR_WIDTH: f32 = 12.0;
 const SCROLLBAR_THUMB_WIDTH: f32 = 6.0;
 const SCROLLBAR_MIN_THUMB: f32 = 24.0;
 /// Lines of scrollback per mouse wheel notch.
@@ -85,6 +85,19 @@ impl Default for TerminalView {
     }
 }
 
+/// Where the parts of a terminal go.
+#[derive(Debug, Clone, Copy)]
+struct Placement {
+    /// Everything that is painted.
+    rect: Rect,
+    text: Rect,
+    scrollbar: Rect,
+    /// The top left corner of the first cell.
+    origin: Pos2,
+    /// Whether to take the keyboard focus when nothing else has it.
+    idle_focus: bool,
+}
+
 /// Cell geometry in points.
 #[derive(Debug, Clone, Copy)]
 struct Metrics {
@@ -127,36 +140,87 @@ impl TerminalView {
         self.zoom = 1.0;
     }
 
+    /// The size of a character cell in points.
+    pub fn cell_size(&self, ctx: &egui::Context) -> Vec2 {
+        let font = self.font();
+        ctx.fonts_mut(|f| vec2(f.glyph_width(&font, 'M'), f.row_height(&font)))
+    }
+
     /// Lay out, handle input and paint. Call once per frame.
     pub fn show(&mut self, ui: &mut Ui, term: &mut Terminal) -> ViewOutput {
-        let mut out = ViewOutput::default();
-        let font = self.font();
-        let cell = ui
-            .ctx()
-            .fonts_mut(|f| vec2(f.glyph_width(&font, 'M'), f.row_height(&font)));
+        let cell = self.cell_size(ui.ctx());
         let available = ui.available_size().max(cell + vec2(2.0, 2.0) * PADDING);
         // The text keeps a small gap from the edges; the background fills them.
         let grid = available - vec2(2.0, 2.0) * PADDING - vec2(SCROLLBAR_WIDTH, 0.0);
 
         let cols = ((grid.x / cell.x).floor() as u16).max(1);
         let rows = ((grid.y / cell.y).floor() as u16).max(1);
-        if term.size() != (cols, rows) {
+        let resized = term.size() != (cols, rows);
+        if resized {
             let ppp = ui.ctx().pixels_per_point();
             term.resize(cols, rows, (cell.x * ppp) as u16, (cell.y * ppp) as u16);
-            out.resize = Some((cols, rows));
         }
 
-        // A fixed id, so the keyboard focus stays when widgets above the
-        // terminal (find bar, status lines) come and go.
         let (rect, _) = ui.allocate_exact_size(available, Sense::hover());
-        let (text_rect, bar_rect) = rect.split_left_right_at_x(rect.right() - SCROLLBAR_WIDTH);
+        let (text, scrollbar) = rect.split_left_right_at_x(rect.right() - SCROLLBAR_WIDTH);
+        let place = Placement {
+            rect,
+            text,
+            scrollbar,
+            origin: rect.min + vec2(PADDING, PADDING),
+            idle_focus: true,
+        };
+        let mut out = self.show_at(ui, term, cell, place);
+        if resized {
+            out.resize = Some((cols, rows));
+        }
+        out
+    }
+
+    /// Like [`Self::show`], for a terminal whose size is decided elsewhere:
+    /// its first cell is at `origin` and the scrollbar goes in the
+    /// `scrollbar` points to the right of the text. Only a terminal with
+    /// `idle_focus` takes the keyboard focus when nothing else has it.
+    pub fn show_grid(
+        &mut self,
+        ui: &mut Ui,
+        term: &mut Terminal,
+        origin: Pos2,
+        scrollbar: f32,
+        idle_focus: bool,
+    ) -> ViewOutput {
+        let cell = self.cell_size(ui.ctx());
+        let (cols, rows) = term.size();
+        let text = Rect::from_min_size(origin, vec2(f32::from(cols), f32::from(rows)) * cell);
+        let bar = Rect::from_min_size(text.right_top(), vec2(scrollbar, text.height()));
+        let place = Placement {
+            rect: text.union(bar),
+            text,
+            scrollbar: bar,
+            origin,
+            idle_focus,
+        };
+        self.show_at(ui, term, cell, place)
+    }
+
+    fn show_at(
+        &mut self,
+        ui: &mut Ui,
+        term: &mut Terminal,
+        cell: Vec2,
+        place: Placement,
+    ) -> ViewOutput {
+        let mut out = ViewOutput::default();
+        let rect = place.rect;
+        // Fixed ids, so the keyboard focus stays when widgets above the
+        // terminal (find bar, status lines) come and go.
         let response = ui.interact(
-            text_rect,
+            place.text,
             ui.make_persistent_id("terminal"),
             Sense::click_and_drag(),
         );
         let bar = ui.interact(
-            bar_rect,
+            place.scrollbar,
             ui.make_persistent_id("scrollbar"),
             Sense::click_and_drag(),
         );
@@ -174,7 +238,8 @@ impl TerminalView {
         let pending = ui
             .data(|d| d.get_temp::<bool>(Id::unique(FOCUS_PENDING)))
             .unwrap_or(false);
-        let nothing_focused = ui.memory(|m| m.focused().is_none())
+        let nothing_focused = place.idle_focus
+            && ui.memory(|m| m.focused().is_none())
             && !pending
             && !ui.input(|i| {
                 i.pointer.any_pressed() || i.pointer.any_released() || i.pointer.any_down()
@@ -196,7 +261,7 @@ impl TerminalView {
         });
         let metrics = Metrics {
             cell,
-            origin: rect.min + vec2(PADDING, PADDING),
+            origin: place.origin,
         };
 
         if response.has_focus() {
@@ -468,10 +533,11 @@ impl TerminalView {
             }
             _ => self.scrollbar_grab = None,
         }
-        let x = bar.rect.center().x - SCROLLBAR_THUMB_WIDTH / 2.0;
+        let width = SCROLLBAR_THUMB_WIDTH.min(bar.rect.width() - 1.0);
+        let x = bar.rect.center().x - width / 2.0;
         Some(Rect::from_min_size(
             pos2(x, top_for(term.display_offset())),
-            vec2(SCROLLBAR_THUMB_WIDTH, height),
+            vec2(width, height),
         ))
     }
 
