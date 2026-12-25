@@ -4,7 +4,7 @@ All notable changes are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.7.0] - 2026-12-25
 
 ### Added
 
@@ -220,6 +220,7 @@ The first release.
 - Windows MSI installer and portable zip; Linux `.deb`, `.rpm`, AppImage, `.tar.gz` and Flatpak.
 - Optional check for new releases at startup.
 
+[0.7.0]: https://github.com/rooste-ssh/rooste-ssh/releases/tag/v0.7.0
 [0.6.1]: https://github.com/rooste-ssh/rooste-ssh/releases/tag/v0.6.1
 [0.6.0]: https://github.com/rooste-ssh/rooste-ssh/releases/tag/v0.6.0
 [0.5.1]: https://github.com/rooste-ssh/rooste-ssh/releases/tag/v0.5.1
