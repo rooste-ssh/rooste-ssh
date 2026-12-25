@@ -1,6 +1,6 @@
 //! The application window: menu, session manager, tabs and dialogs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -15,6 +15,7 @@ use rooste_tmux::{
 };
 
 use crate::dialogs::{self, Decision, ProfileEditor, SettingsEditor};
+use crate::icons;
 use crate::manager::{self, ManagerAction, ManagerState};
 use crate::palette::{self as command_palette, Command};
 use crate::picker::{PickId, PickKind, Picker, path_row};
@@ -22,6 +23,7 @@ use crate::session::{ConnectRequest, SessionCommand};
 use crate::tab::{SessionTab, TabAction, TmuxRole};
 use crate::theme;
 use crate::tools::{AgentAction, AgentWindow, KeyConverter, KeyGenerator};
+use crate::widgets;
 
 pub use crate::tab::TabState;
 
@@ -135,10 +137,18 @@ struct TabBehavior {
     menu_actions: Vec<(TileId, TabMenuAction)>,
     /// Where scripts are kept, for the "Run script" menu.
     scripts_dir: Option<PathBuf>,
-    /// The selected tab being drawn and whether its terminal has keyboard
-    /// focus, noted while choosing its text color (egui_tiles tells only that
-    /// hook) for its accent line.
-    selected_tab: std::cell::Cell<Option<(TileId, bool)>>,
+    /// Some terminal has the keyboard focus.
+    terminal_focused: bool,
+    /// The "New tab" button was clicked.
+    new_tab: bool,
+}
+
+/// What a tab's status mark shows.
+#[derive(Clone, Copy)]
+enum TabStatus {
+    Live,
+    Busy,
+    Ended,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,18 +176,7 @@ impl egui_tiles::Behavior<SessionTab> for TabBehavior {
     }
 
     fn tab_title_for_pane(&mut self, tab: &SessionTab) -> egui::WidgetText {
-        let mut job = egui::text::LayoutJob::default();
-        let font = egui::FontId::proportional(14.0);
-        if tab.has_ended() {
-            let red = egui::TextFormat::simple(font.clone(), egui::Color32::from_rgb(220, 80, 80));
-            job.append("⏺ ", 0.0, red);
-        }
-        job.append(
-            &tab.title(),
-            0.0,
-            egui::TextFormat::simple(font, egui::Color32::PLACEHOLDER),
-        );
-        job.into()
+        tab.title().into()
     }
 
     fn is_tab_closable(&self, _tiles: &egui_tiles::Tiles<SessionTab>, _tile_id: TileId) -> bool {
@@ -195,57 +194,40 @@ impl egui_tiles::Behavior<SessionTab> for TabBehavior {
     }
 
     fn tab_bar_height(&self, _style: &egui::Style) -> f32 {
-        30.0
+        36.0
     }
 
-    fn tab_title_spacing(&self, _visuals: &egui::Visuals) -> f32 {
-        12.0
+    fn tab_bar_color(&self, visuals: &egui::Visuals) -> egui::Color32 {
+        theme::colors(visuals).chrome
     }
 
-    /// Unselected tabs get a background between the bar's and the selected
-    /// tab's, and an outline, so they still look like tabs.
-    fn tab_bg_color(
-        &self,
-        visuals: &egui::Visuals,
+    fn tab_bar_hline_stroke(&self, _visuals: &egui::Visuals) -> egui::Stroke {
+        egui::Stroke::NONE
+    }
+
+    fn gap_width(&self, _style: &egui::Style) -> f32 {
+        1.0
+    }
+
+    /// "New tab" after the last tab.
+    fn tab_bar_trailing_ui(
+        &mut self,
         _tiles: &egui_tiles::Tiles<SessionTab>,
+        ui: &mut Ui,
         _tile_id: TileId,
-        state: &egui_tiles::TabState,
-    ) -> egui::Color32 {
-        if state.active {
-            visuals.panel_fill
-        } else {
-            self.tab_bar_color(visuals)
-                .lerp_to_gamma(visuals.panel_fill, 0.5)
-        }
-    }
-
-    fn tab_outline_stroke(
-        &self,
-        visuals: &egui::Visuals,
-        _tiles: &egui_tiles::Tiles<SessionTab>,
-        _tile_id: TileId,
-        state: &egui_tiles::TabState,
-    ) -> egui::Stroke {
-        if state.active {
-            egui::Stroke::new(1.0, visuals.widgets.active.bg_fill)
-        } else {
-            egui::Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color)
-        }
-    }
-
-    fn tab_text_color(
-        &self,
-        visuals: &egui::Visuals,
-        tiles: &egui_tiles::Tiles<SessionTab>,
-        tile_id: TileId,
-        state: &egui_tiles::TabState,
-    ) -> egui::Color32 {
-        if state.active {
-            let focused = matches!(tiles.get(tile_id), Some(Tile::Pane(tab)) if tab.view.has_focus);
-            self.selected_tab.set(Some((tile_id, focused)));
-            visuals.strong_text_color()
-        } else {
-            visuals.weak_text_color()
+        _tabs: &egui_tiles::Tabs,
+    ) {
+        ui.add_space(4.0);
+        if widgets::icon_button_enabled(
+            ui,
+            true,
+            icons::ADD,
+            "New tab",
+            "New connection (Ctrl+Shift+T)",
+        )
+        .clicked()
+        {
+            self.new_tab = true;
         }
     }
 
@@ -257,18 +239,51 @@ impl egui_tiles::Behavior<SessionTab> for TabBehavior {
         tile_id: TileId,
         state: &egui_tiles::TabState,
     ) -> egui::Response {
-        let text = self.tab_title_for_tile(tiles, tile_id);
-        let close_btn_size = egui::Vec2::splat(self.close_button_outer_size());
-        let close_btn_left_padding = 4.0;
-        let font_id = egui::TextStyle::Button.resolve(ui.style());
-        let galley = text.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, font_id);
-
-        let x_margin = self.tab_title_spacing(ui.visuals());
-
-        let button_width = galley.size().x
-            + 2.0 * x_margin
-            + f32::from(state.closable) * (close_btn_left_padding + close_btn_size.x);
-        let (_, tab_rect) = ui.allocate_space(egui::vec2(button_width, ui.available_height()));
+        let c = theme::colors(ui.visuals());
+        let (name, label, badges, status, focused, gateway) = match tiles.get(tile_id) {
+            Some(Tile::Pane(tab)) => (
+                tab.name.clone(),
+                tab.title(),
+                tab.badges(),
+                match tab.state {
+                    TabState::Connected => TabStatus::Live,
+                    TabState::Connecting(_) | TabState::Reconnecting { .. } => TabStatus::Busy,
+                    TabState::Closed(_) | TabState::Failed(_) => TabStatus::Ended,
+                },
+                tab.view.has_focus,
+                matches!(tab.tmux_role, TmuxRole::Gateway { .. }),
+            ),
+            _ => {
+                let text = self.tab_title_for_tile(tiles, tile_id).text().to_owned();
+                (
+                    text.clone(),
+                    text,
+                    Vec::new(),
+                    TabStatus::Live,
+                    false,
+                    false,
+                )
+            }
+        };
+        const MARGIN: f32 = 12.0;
+        const STATUS: f32 = 16.0;
+        const BADGE: f32 = 18.0;
+        const CLOSE: f32 = 22.0;
+        // With a split, the tab that gets the keyboard input stands out. While
+        // no terminal has the focus (in a dialog, say), none is dimmed.
+        let elsewhere = self.terminal_focused && !focused;
+        let color = if state.active && !elsewhere {
+            c.strong
+        } else {
+            c.muted
+        };
+        let font = egui::FontId::proportional(14.0);
+        let mut job = egui::text::LayoutJob::simple_singleline(name, font, color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(220.0);
+        let galley = ui.painter().layout_job(job);
+        let width =
+            MARGIN + STATUS + galley.size().x + badges.len() as f32 * BADGE + CLOSE + MARGIN;
+        let (_, tab_rect) = ui.allocate_space(egui::vec2(width, ui.available_height()));
 
         let draggable = self.is_tile_draggable(tiles, tile_id);
         let sense = if draggable {
@@ -277,136 +292,99 @@ impl egui_tiles::Behavior<SessionTab> for TabBehavior {
             egui::Sense::click()
         };
         let tab_response = ui.interact(tab_rect, id, sense);
-        let tab_response = if draggable {
-            tab_response.on_hover_cursor(self.tab_hover_cursor_icon())
-        } else {
-            tab_response
-        };
-
         tab_response.widget_info(|| {
-            egui::WidgetInfo::selected(
-                egui::Role::Button,
-                ui.is_enabled(),
-                state.active,
-                galley.text(),
-            )
+            egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), state.active, &label)
         });
 
         if ui.is_rect_visible(tab_rect) && !state.is_being_dragged {
-            let bg_color = self.tab_bg_color(ui.visuals(), tiles, tile_id, state);
-            let stroke = self.tab_outline_stroke(ui.visuals(), tiles, tile_id, state);
-            ui.painter().rect(
-                tab_rect.shrink(0.5),
-                0.0,
-                bg_color,
-                stroke,
-                egui::StrokeKind::Inside,
-            );
-
+            let painter = ui.painter();
+            let corners = egui::CornerRadius {
+                nw: 8,
+                ne: 8,
+                sw: 0,
+                se: 0,
+            };
+            let shape = tab_rect.with_min_y(tab_rect.top() + 4.0);
             if state.active {
-                ui.painter().hline(
-                    tab_rect.x_range(),
-                    tab_rect.bottom(),
-                    egui::Stroke::new(stroke.width + 1.0, bg_color),
-                );
+                painter.rect_filled(shape, corners, c.well);
+            } else if tab_response.hovered() {
+                painter.rect_filled(shape.shrink2(egui::vec2(2.0, 3.0)), theme::RADIUS, c.hover);
             }
 
-            let text_color = self.tab_text_color(ui.visuals(), tiles, tile_id, state);
-            let text_position = egui::Align2::LEFT_CENTER
-                .align_size_within_rect(galley.size(), tab_rect.shrink(x_margin))
-                .min;
-
-            ui.painter().galley(text_position, galley, text_color);
-
-            if state.closable {
-                let close_btn_rect = egui::Align2::RIGHT_CENTER
-                    .align_size_within_rect(close_btn_size, tab_rect.shrink(x_margin));
-
-                let close_btn_id = ui.auto_id_with("tab_close_btn");
-                let close_btn_response = ui
-                    .interact(close_btn_rect, close_btn_id, egui::Sense::click_and_drag())
-                    .on_hover_cursor(egui::CursorIcon::Default);
-
-                close_btn_response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Close")
-                });
-
-                let visuals = ui.style().interact(&close_btn_response);
-                let rect = close_btn_rect
-                    .shrink(self.close_button_inner_margin())
-                    .expand(visuals.expansion);
-                let stroke = visuals.fg_stroke;
-
-                ui.painter()
-                    .line_segment([rect.left_top(), rect.right_bottom()], stroke);
-                ui.painter()
-                    .line_segment([rect.right_top(), rect.left_bottom()], stroke);
-
-                if (close_btn_response.clicked()
-                    || tab_response.clicked_by(egui::PointerButton::Middle))
-                    && self.on_tab_close(tiles, tile_id)
-                {
-                    tiles.remove(tile_id);
+            let middle = shape.center().y;
+            let mut x = tab_rect.left() + MARGIN;
+            let dot = egui::pos2(x + 4.0, middle);
+            match status {
+                TabStatus::Live if gateway => {
+                    painter.circle_filled(dot, 3.5, c.accent);
                 }
+                TabStatus::Live => {
+                    painter.circle_filled(dot, 3.5, c.connected);
+                }
+                TabStatus::Busy => {
+                    painter.circle_stroke(dot, 3.5, egui::Stroke::new(1.5, c.warning));
+                }
+                TabStatus::Ended => {
+                    painter.text(
+                        dot,
+                        egui::Align2::CENTER_CENTER,
+                        icons::CLOSE,
+                        icons::font(12.0),
+                        c.error,
+                    );
+                }
+            }
+            x += STATUS;
+            let top = middle - galley.size().y / 2.0;
+            let name_width = galley.size().x;
+            painter.galley(egui::pos2(x, top), galley, color);
+            x += name_width + 6.0;
+            for (icon, _) in &badges {
+                painter.text(
+                    egui::pos2(x, middle),
+                    egui::Align2::LEFT_CENTER,
+                    icon,
+                    icons::font(14.0),
+                    c.warning,
+                );
+                x += BADGE;
+            }
+
+            let close_rect = egui::Rect::from_center_size(
+                egui::pos2(tab_rect.right() - MARGIN - 4.0, middle),
+                egui::Vec2::splat(20.0),
+            );
+            let close = ui.interact(close_rect, id.with("close"), egui::Sense::click());
+            close.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Close")
+            });
+            // The button stays in the tab order; it's only drawn when it's
+            // likely to be wanted.
+            if state.active || tab_response.hovered() || close.hovered() || close.has_focus() {
+                if close.hovered() || close.has_focus() {
+                    ui.painter().rect_filled(close_rect, 4.0, c.pressed);
+                }
+                ui.painter().text(
+                    close_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    icons::CLOSE,
+                    icons::font(13.0),
+                    if close.hovered() { c.strong } else { c.muted },
+                );
+            }
+            if (close.clicked() || tab_response.middle_clicked())
+                && self.on_tab_close(tiles, tile_id)
+            {
+                tiles.remove(tile_id);
             }
         }
 
         let resp = self.on_tab_button(tiles, tile_id, tab_response);
 
-        // Beside the tmux gateway tab (main session), render an emoji "➕" tag to create a new tmux window.
-        let is_gateway = matches!(
-            tiles.get(tile_id),
-            Some(Tile::Pane(tab)) if matches!(tab.tmux_role, TmuxRole::Gateway { .. })
-        );
-        if is_gateway {
-            ui.add_space(2.0);
-            let plus_width = 28.0;
-            let (plus_rect, plus_response) = ui.allocate_exact_size(
-                egui::vec2(plus_width, ui.available_height()),
-                egui::Sense::click(),
-            );
-            if ui.is_rect_visible(plus_rect) {
-                let visuals = ui.visuals();
-                let hovered = plus_response.hovered();
-                let bg_color = if hovered {
-                    visuals.widgets.hovered.bg_fill
-                } else {
-                    self.tab_bar_color(visuals)
-                        .lerp_to_gamma(visuals.panel_fill, 0.5)
-                };
-                let stroke = if hovered {
-                    egui::Stroke::new(1.0, visuals.widgets.hovered.bg_stroke.color)
-                } else {
-                    egui::Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color)
-                };
-                ui.painter().rect(
-                    plus_rect.shrink(0.5),
-                    0.0,
-                    bg_color,
-                    stroke,
-                    egui::StrokeKind::Inside,
-                );
-                let font_id = egui::TextStyle::Button.resolve(ui.style());
-                let text_color = if hovered {
-                    visuals.strong_text_color()
-                } else {
-                    visuals.text_color()
-                };
-                let plus_galley = ui
-                    .painter()
-                    .layout_no_wrap("➕".to_owned(), font_id, text_color);
-                let text_pos = egui::Align2::CENTER_CENTER
-                    .align_size_within_rect(plus_galley.size(), plus_rect)
-                    .min;
-                ui.painter().galley(text_pos, plus_galley, text_color);
-            }
-            let plus_response = plus_response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("New tmux window");
-            if plus_response.clicked() {
-                self.menu_actions
-                    .push((tile_id, TabMenuAction::TmuxNewWindow));
-            }
+        // Beside the tmux gateway tab (main session): a new tmux window.
+        if gateway && widgets::icon_button(ui, icons::SPLIT_RIGHT, "New tmux window").clicked() {
+            self.menu_actions
+                .push((tile_id, TabMenuAction::TmuxNewWindow));
         }
 
         resp
@@ -426,37 +404,6 @@ impl egui_tiles::Behavior<SessionTab> for TabBehavior {
         let Some(Tile::Pane(tab)) = tiles.get(tile_id) else {
             return response;
         };
-        // A line along the top of the selected tab in each group: in the
-        // accent color where the keyboard input goes, grey in other groups.
-        if let Some((selected, focused)) = self.selected_tab.take()
-            && selected == tile_id
-        {
-            let visuals = &response.ctx.global_style().visuals;
-            let is_gateway = matches!(tab.tmux_role, TmuxRole::Gateway { .. });
-            let accent = if focused {
-                if is_gateway {
-                    egui::Color32::from_rgb(245, 130, 32)
-                } else {
-                    visuals.hyperlink_color
-                }
-            } else {
-                egui::Color32::from_gray(if visuals.dark_mode { 110 } else { 160 })
-            };
-            // Matches the outline, which egui_tiles draws half a point inside.
-            let rect = response.rect.shrink(0.5);
-            response
-                .ctx
-                .layer_painter(response.layer_id)
-                .with_clip_rect(response.interact_rect)
-                .rect_filled(
-                    egui::Rect::from_min_max(
-                        rect.left_top(),
-                        egui::pos2(rect.right(), rect.top() + 3.0),
-                    ),
-                    0.0,
-                    accent,
-                );
-        }
         let ended = tab.has_ended();
         let logging = tab.log.is_some();
         let recording = tab.recording.is_some();
@@ -733,15 +680,16 @@ impl RoosteApp {
         let Some(release) = self.update_banner.clone() else {
             return;
         };
-        let fill = ui.visuals().faint_bg_color;
+        let c = theme::colors(ui.visuals());
         egui::Panel::top("update-banner")
             .frame(
                 egui::Frame::side_top_panel(&ui.ctx().global_style())
-                    .fill(fill)
-                    .inner_margin(egui::Margin::symmetric(10, 6)),
+                    .fill(c.selection)
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
             )
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    widgets::icon_label(ui, icons::DOWNLOAD, c.accent);
                     ui.label(
                         RichText::new(format!(
                             "Rooste SSH {} is available (you have {}).",
@@ -766,10 +714,7 @@ impl RoosteApp {
                         self.update_banner = None;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button("×")
-                            .on_hover_text("Hide until next start")
-                            .clicked()
+                        if widgets::icon_button(ui, icons::CLOSE, "Hide until next start").clicked()
                         {
                             self.update_banner = None;
                         }
@@ -1826,6 +1771,7 @@ impl RoosteApp {
         {
             tab.start_recording(&path);
         }
+        crate::fonts::ensure_installed(&ctx);
         // Before the terminal reads keys, so these keys don't reach the shell.
         self.terminal_shortcuts(&ctx);
         if self.applied_theme != Some(self.config.settings.theme) {
@@ -1940,12 +1886,18 @@ impl RoosteApp {
         self.status_bar(ui);
         if self.show_manager {
             let mut action = None;
+            let connected: HashSet<String> = self
+                .tabs()
+                .filter(|tab| tab.state == TabState::Connected)
+                .filter_map(|tab| tab.profile_id.clone())
+                .collect();
             egui::Panel::left("session-manager")
                 .frame(theme::side_panel_frame(&ctx))
                 .resizable(true)
                 .default_size(240.0)
                 .show(ui, |ui| {
-                    action = manager::show(ui, &mut self.manager, &self.config.profiles);
+                    action =
+                        manager::show(ui, &mut self.manager, &self.config.profiles, &connected);
                 });
             if let Some(action) = action {
                 self.handle_manager(&ctx, action);
@@ -1955,7 +1907,7 @@ impl RoosteApp {
         // No margin (tabs reach the edges), but the theme's background: the
         // window behind it is nearly black.
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(ctx.global_style().visuals.panel_fill))
+            .frame(egui::Frame::NONE.fill(theme::colors(&ctx.global_style().visuals).well))
             .show(ui, |ui| {
                 if self.tree.is_empty() {
                     self.welcome(ui);
@@ -1964,7 +1916,8 @@ impl RoosteApp {
                         close_requests: Vec::new(),
                         menu_actions: Vec::new(),
                         scripts_dir: self.scripts_dir(),
-                        selected_tab: std::cell::Cell::new(None),
+                        terminal_focused: self.tabs().any(|tab| tab.view.has_focus),
+                        new_tab: false,
                     };
                     let broadcast = self.broadcast;
                     for (_, tile) in self.tree.tiles.iter_mut() {
@@ -1981,6 +1934,9 @@ impl RoosteApp {
                     self.tree.ui(&mut behavior, ui);
                     self.follow_tab_switches();
                     self.deliver_broadcast();
+                    if behavior.new_tab {
+                        self.dialog = Some(Dialog::QuickConnect);
+                    }
                     for id in behavior.close_requests {
                         self.request_close(id);
                     }
@@ -2104,8 +2060,7 @@ impl RoosteApp {
                             ui.close();
                         }
                     }
-                    if ui
-                        .checkbox(&mut self.broadcast, "Broadcast input to all tabs")
+                    if widgets::checkbox(ui, &mut self.broadcast, "Broadcast input to all tabs")
                         .clicked()
                     {
                         self.broadcast = !self.broadcast;
@@ -2153,10 +2108,7 @@ impl RoosteApp {
                     }
                 });
                 ui.menu_button("View", |ui| {
-                    if ui
-                        .checkbox(&mut self.show_manager, "Session manager")
-                        .clicked()
-                    {
+                    if widgets::checkbox(ui, &mut self.show_manager, "Session manager").clicked() {
                         ui.close();
                     }
                     if ui.button("Command palette…").clicked() {
@@ -2193,8 +2145,73 @@ impl RoosteApp {
                     ui.separator();
                     ui.weak(format!("Rooste SSH {}", env!("CARGO_PKG_VERSION")));
                 });
+                self.menu_bar_tools(ui);
             });
         });
+    }
+
+    /// The most used actions, at the right end of the menu bar.
+    fn menu_bar_tools(&mut self, ui: &mut Ui) {
+        // The menus come first in narrow windows.
+        if ui.available_width() < 380.0 {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let has_tab = self.active_tab_id().is_some();
+        let mut chosen = None;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (icon, label, tooltip, command) in [
+                (
+                    icons::SPLIT_DOWN,
+                    "Split the tab down",
+                    "Split down: the same session again, below",
+                    Command::SplitDown,
+                ),
+                (
+                    icons::SPLIT_RIGHT,
+                    "Split the tab right",
+                    "Split right: the same session again, beside this one",
+                    Command::SplitRight,
+                ),
+                (
+                    icons::FOLDER,
+                    "Show or hide files",
+                    "Show or hide files (SFTP)",
+                    Command::ToggleFiles,
+                ),
+            ] {
+                if widgets::icon_button_enabled(ui, has_tab, icon, label, tooltip).clicked() {
+                    chosen = Some(command);
+                }
+            }
+            if widgets::icon_button(ui, icons::SIDEBAR, "Show or hide sessions").clicked() {
+                self.show_manager = !self.show_manager;
+            }
+            ui.add_space(8.0);
+            ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
+            let muted = theme::colors(ui.visuals()).muted;
+            let search = egui::Button::new((
+                icons::text(icons::SEARCH, 15.0).color(muted),
+                RichText::new("Search commands").color(muted),
+            ))
+            .shortcut_text("Ctrl+Shift+P")
+            .fill(theme::colors(ui.visuals()).well)
+            .stroke(egui::Stroke::new(1.0, theme::colors(ui.visuals()).border))
+            .min_size(egui::vec2(250.0, 26.0));
+            let search = ui.add(search);
+            search.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, true, "Search commands")
+            });
+            if search.clicked() {
+                self.dialog = Some(Dialog::Palette {
+                    query: String::new(),
+                });
+            }
+        });
+        if let Some(command) = chosen {
+            self.run_command(&ctx, command);
+        }
     }
 
     fn status_bar(&mut self, ui: &mut Ui) {
@@ -2203,16 +2220,19 @@ impl RoosteApp {
         };
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
+                let c = theme::colors(ui.visuals());
                 if notice.error {
-                    ui.colored_label(ui.visuals().error_fg_color, &notice.text);
+                    widgets::icon_label(ui, icons::ERROR, c.error);
+                    ui.colored_label(c.error, &notice.text);
                 } else {
+                    widgets::icon_label(ui, icons::INFO, c.muted);
                     ui.label(&notice.text);
                 }
                 if let Some((label, url)) = &notice.link {
                     ui.hyperlink_to(label, url);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                    if widgets::icon_button(ui, icons::CLOSE, "Dismiss").clicked() {
                         self.notice = None;
                     }
                 });
@@ -2221,34 +2241,51 @@ impl RoosteApp {
     }
 
     fn welcome(&mut self, ui: &mut Ui) {
+        const CARD: f32 = 482.0;
         let ctx = ui.ctx().clone();
+        let c = theme::colors(ui.visuals());
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.add_space(48.0);
-            ui.vertical_centered(|ui| {
-                ui.heading("Rooste SSH");
-                ui.add_space(4.0);
-                ui.label(RichText::new("Double-click a saved session, or connect quickly:").weak());
-            });
-            ui.add_space(24.0);
-            // Center the form, with at least a small gap from the panel edge.
-            let indent = ((ui.available_width() - 420.0) / 2.0).max(16.0);
+            // Centered, a little above the middle.
+            let spare = (ui.available_height() - 440.0).max(0.0);
+            ui.add_space(24.0 + spare * 0.4);
+            let left = ((ui.available_width() - CARD) / 2.0).max(16.0);
             ui.horizontal(|ui| {
-                ui.add_space(indent);
+                ui.add_space(left);
                 ui.vertical(|ui| {
-                    let mut submit = self.quick_form(ui);
-                    ui.add_space(8.0);
-                    // Centered under the form.
-                    let width = ui.min_rect().width();
-                    let size = egui::vec2(width, 36.0);
-                    let layout = egui::Layout::top_down(egui::Align::Center);
-                    ui.allocate_ui_with_layout(size, layout, |ui| {
-                        let connect =
-                            egui::Button::new("Connect").min_size(egui::vec2(140.0, 32.0));
-                        submit |= crate::theme::primary(ui, |ui| ui.add(connect)).clicked();
+                    ui.set_width(CARD);
+                    ui.horizontal(|ui| {
+                        prompt_mark(ui, c);
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.heading("Connect to a server");
+                            let hint = if self.config.profiles.is_empty() {
+                                "Fill in the host, or save it as a session to reuse it."
+                            } else {
+                                "Fill in the host, or double-click a saved session."
+                            };
+                            ui.label(RichText::new(hint).weak());
+                        });
                     });
-                    if submit {
-                        self.quick_connect(&ctx);
-                    }
+                    ui.add_space(14.0);
+                    egui::Frame::new()
+                        .fill(c.chrome)
+                        .stroke(egui::Stroke::new(1.0, c.border))
+                        .corner_radius(12)
+                        .inner_margin(20)
+                        .show(ui, |ui| {
+                            ui.set_width(CARD - 42.0);
+                            let mut submit = self.quick_form(ui);
+                            ui.add_space(10.0);
+                            let size = egui::vec2(ui.available_width(), 34.0);
+                            submit |= theme::primary(ui, |ui| {
+                                ui.add_sized(size, egui::Button::new("Connect"))
+                            })
+                            .clicked();
+                            if submit {
+                                self.quick_connect(&ctx);
+                            }
+                        });
                 });
             });
         });
@@ -2260,10 +2297,11 @@ impl RoosteApp {
         let mut submit = false;
         egui::Grid::new("quick-connect")
             .num_columns(2)
+            .min_col_width(dialogs::LABEL_WIDTH)
             .spacing(crate::theme::FORM_SPACING)
             .show(ui, |ui| {
                 let mut field = |ui: &mut Ui, label: &str, value: &mut String, password: bool| {
-                    let label = ui.label(label);
+                    let label = dialogs::form_label(ui, label);
                     let edit = egui::TextEdit::singleline(value)
                         .margin(crate::theme::FIELD_MARGIN)
                         .password(password)
@@ -2273,8 +2311,10 @@ impl RoosteApp {
                         response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.end_row();
                 };
-                field(ui, "Host", &mut self.quick.host, false);
-                field(ui, "Port", &mut self.quick.port, false);
+                let (host, port) =
+                    dialogs::host_and_port(ui, &mut self.quick.host, &mut self.quick.port, "22");
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let entered = enter && (host.lost_focus() || port.lost_focus());
                 field(ui, "User", &mut self.quick.user, false);
                 field(ui, "Password", &mut self.quick.password, true);
                 let key_file = path_row(
@@ -2285,17 +2325,19 @@ impl RoosteApp {
                     PickId::QuickKeyFile,
                     PickKind::OpenFile,
                 );
+                submit |= entered;
                 submit |= key_file.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.label("");
-                ui.checkbox(&mut self.quick.use_agent, "Use SSH agent");
+                widgets::checkbox(ui, &mut self.quick.use_agent, "Use SSH agent");
                 ui.end_row();
                 ui.label("");
-                ui.checkbox(&mut self.quick.allow_legacy, "Allow legacy algorithms")
+                widgets::checkbox(ui, &mut self.quick.allow_legacy, "Allow legacy algorithms")
                     .on_hover_text("Offer outdated SHA-1 and CBC algorithms for old devices");
                 ui.end_row();
             });
         if let Some(error) = &self.quick_error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
+            ui.add_space(6.0);
+            widgets::error_message(ui, error);
         }
         submit
     }
@@ -2535,6 +2577,24 @@ impl RoosteApp {
             self.window_title = title;
         }
     }
+}
+
+/// The prompt from the app icon.
+fn prompt_mark(ui: &mut Ui, c: &theme::Colors) {
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(44.0), egui::Sense::hover());
+    let painter = ui.painter();
+    // The icon's own slate, in both themes.
+    painter.rect_filled(rect, 10.0, egui::Color32::from_rgb(0x1f, 0x22, 0x29));
+    painter.rect_stroke(
+        rect,
+        10.0,
+        egui::Stroke::new(1.0, c.border),
+        egui::StrokeKind::Inside,
+    );
+    let at = |x: f32, y: f32| rect.min + egui::vec2(x, y);
+    let stroke = egui::Stroke::new(3.5, egui::Color32::from_rgb(0xf2, 0x7d, 0x2c));
+    painter.line(vec![at(11.0, 15.0), at(20.0, 22.0), at(11.0, 29.0)], stroke);
+    painter.line_segment([at(23.0, 31.0), at(34.0, 31.0)], stroke);
 }
 
 /// Replace `old` with `new` among a container's children.

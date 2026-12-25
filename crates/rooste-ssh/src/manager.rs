@@ -1,9 +1,14 @@
 //! The session manager: saved profiles in a searchable folder tree.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
+use egui::collapsing_header::CollapsingState;
 use egui::{RichText, Ui};
-use rooste_core::Profile;
+use rooste_core::{Profile, Protocol};
+
+use crate::icons;
+use crate::theme::colors;
+use crate::widgets::{self, Row};
 
 /// What the user asked for in the session manager.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,34 +62,54 @@ impl<'a> Folder<'a> {
     }
 }
 
-pub fn show(ui: &mut Ui, state: &mut ManagerState, profiles: &[Profile]) -> Option<ManagerAction> {
+/// Draw the session manager. `connected` has the ids of the profiles with a
+/// live connection.
+pub fn show(
+    ui: &mut Ui,
+    state: &mut ManagerState,
+    profiles: &[Profile],
+    connected: &HashSet<String>,
+) -> Option<ManagerAction> {
     let mut action = None;
     ui.horizontal(|ui| {
-        ui.heading("Sessions");
+        ui.add_space(4.0);
+        widgets::section(ui, "Sessions");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("➕").on_hover_text("New session").clicked() {
+            if widgets::icon_button_enabled(ui, true, icons::ADD, "Add session", "New session")
+                .clicked()
+            {
                 action = Some(ManagerAction::New);
             }
         });
     });
+    let muted = colors(ui.visuals()).muted;
     let search = ui.add(
         egui::TextEdit::singleline(&mut state.search)
             .margin(crate::theme::FIELD_MARGIN)
+            .prefix(icons::text(icons::SEARCH, 15.0).color(muted))
             .hint_text("Search")
             .desired_width(f32::INFINITY),
     );
     search.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Search"));
-    ui.separator();
+    ui.add_space(4.0);
 
     if profiles.is_empty() {
-        ui.label(RichText::new("No saved sessions yet.").weak());
-        ui.label(
-            RichText::new(
-                "Create one with ➕ or by right-clicking here, or import from PuTTY or \
-                 ~/.ssh/config.",
-            )
-            .weak(),
-        );
+        ui.add_space(8.0);
+        ui.label("No saved sessions yet");
+        ui.label(RichText::new("Save a server to connect with a double-click.").weak());
+        ui.add_space(6.0);
+        if widgets::button_with_icon(ui, icons::ADD, "Create a session").clicked() {
+            action = Some(ManagerAction::New);
+        }
+        if widgets::button_with_icon(ui, icons::IMPORT, "Import SSH config")
+            .on_hover_text("Add the hosts in ~/.ssh/config")
+            .clicked()
+        {
+            action = Some(ManagerAction::Import { putty: false });
+        }
+        if widgets::button_with_icon(ui, icons::IMPORT, "Import PuTTY sessions").clicked() {
+            action = Some(ManagerAction::Import { putty: true });
+        }
         background_menu(ui, &mut action);
         return action;
     }
@@ -92,9 +117,10 @@ pub fn show(ui: &mut Ui, state: &mut ManagerState, profiles: &[Profile]) -> Opti
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
             if state.search.trim().is_empty() {
                 let root = Folder::build(profiles);
-                folder_ui(ui, &root, "", state, &mut action);
+                folder_ui(ui, &root, "", 0, state, connected, &mut action);
             } else {
                 let mut matches: Vec<&Profile> = profiles
                     .iter()
@@ -102,10 +128,11 @@ pub fn show(ui: &mut Ui, state: &mut ManagerState, profiles: &[Profile]) -> Opti
                     .collect();
                 matches.sort_by_key(|p| p.display_name().to_lowercase());
                 if matches.is_empty() {
-                    ui.label(RichText::new("No matching sessions.").weak());
+                    ui.label(RichText::new("No matching sessions").weak());
                 }
                 for profile in matches {
-                    profile_ui(ui, profile, true, state, &mut action);
+                    let live = connected.contains(&profile.id);
+                    profile_ui(ui, profile, 0, true, live, state, &mut action);
                 }
             }
             background_menu(ui, &mut action);
@@ -145,7 +172,9 @@ fn folder_ui(
     ui: &mut Ui,
     folder: &Folder<'_>,
     path: &str,
+    level: usize,
     state: &mut ManagerState,
+    connected: &HashSet<String>,
     action: &mut Option<ManagerAction>,
 ) {
     for (name, child) in &folder.folders {
@@ -154,47 +183,76 @@ fn folder_ui(
         } else {
             format!("{path}/{name}")
         };
-        let shown = egui::CollapsingHeader::new(format!("📁 {name}"))
-            .id_salt(&child_path)
-            .default_open(true)
-            .show(ui, |ui| folder_ui(ui, child, &child_path, state, action));
-        shown.header_response.context_menu(|ui| {
+        let id = ui.make_persistent_id(("folder", &child_path));
+        let mut open = CollapsingState::load_with_default_open(ui.ctx(), id, true);
+        let is_open = open.is_open();
+        let icon = if is_open {
+            icons::FOLDER_OPEN
+        } else {
+            icons::FOLDER
+        };
+        let row = Row {
+            level: Some(level),
+            open: Some(is_open),
+            strong: true,
+            ..Row::new(icon, colors(ui.visuals()).muted, name)
+        };
+        let response = row.show(ui);
+        if response.clicked() {
+            open.toggle(ui);
+        }
+        response.context_menu(|ui| {
             if ui.button("New session in this folder…").clicked() {
                 *action = Some(ManagerAction::NewInFolder(child_path.clone()));
                 ui.close();
             }
         });
+        open.show_body_unindented(ui, |ui| {
+            folder_ui(ui, child, &child_path, level + 1, state, connected, action);
+        });
     }
     for profile in &folder.profiles {
-        profile_ui(ui, profile, false, state, action);
+        let live = connected.contains(&profile.id);
+        profile_ui(ui, profile, level, false, live, state, action);
     }
 }
 
 fn profile_ui(
     ui: &mut Ui,
     profile: &Profile,
+    level: usize,
     show_folder: bool,
+    live: bool,
     state: &mut ManagerState,
     action: &mut Option<ManagerAction>,
 ) {
     let selected = state.selected.as_deref() == Some(profile.id.as_str());
-    let response = ui
-        .selectable_label(selected, profile.display_name())
-        .on_hover_text(format!(
-            "{}{}:{}{}",
-            if profile.user.is_empty() {
-                String::new()
-            } else {
-                format!("{}@", profile.user)
-            },
-            profile.host,
-            profile.effective_port(),
-            if show_folder && !profile.folder.is_empty() {
-                format!("\nin {}", profile.folder)
-            } else {
-                String::new()
-            }
-        ));
+    let icon = match profile.protocol {
+        Protocol::Ssh => icons::TERMINAL,
+        Protocol::Serial => icons::SERIAL,
+        Protocol::Telnet | Protocol::Raw => icons::NETWORK,
+    };
+    let row = Row {
+        level: Some(level),
+        selected,
+        live,
+        ..Row::new(icon, colors(ui.visuals()).muted, profile.display_name())
+    };
+    let mut address = match (profile.user.as_str(), profile.effective_port()) {
+        ("", port) => format!("{}:{port}", profile.host),
+        (user, port) => format!("{user}@{}:{port}", profile.host),
+    };
+    if profile.protocol == Protocol::Serial {
+        address = profile.host.clone();
+    }
+    if show_folder && !profile.folder.is_empty() {
+        address.push_str(&format!("\nin {}", profile.folder));
+    }
+    if live {
+        address.push_str("\nConnected");
+    }
+    address.push_str("\nDouble-click to connect");
+    let response = row.show(ui).on_hover_text(address);
     if response.clicked() {
         state.selected = Some(profile.id.clone());
     }

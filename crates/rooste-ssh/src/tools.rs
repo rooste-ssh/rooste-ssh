@@ -10,7 +10,7 @@ use crate::dialogs::Decision;
 use crate::picker::{PickId, PickKind, Picker, path_row};
 
 fn field(ui: &mut Ui, label: &str, value: &mut String, password: bool) -> egui::Response {
-    let label = ui.label(label);
+    let label = crate::dialogs::form_label(ui, label);
     let response = ui
         .add(
             egui::TextEdit::singleline(value)
@@ -113,7 +113,7 @@ impl KeyGenerator {
                     .num_columns(2)
                     .spacing(crate::theme::FORM_SPACING)
                     .show(ui, |ui| {
-                        ui.label("Type");
+                        let label = crate::dialogs::form_label(ui, "Type");
                         let before = self.kind;
                         egui::ComboBox::from_id_salt("key-type")
                             .selected_text(self.kind.label())
@@ -121,7 +121,9 @@ impl KeyGenerator {
                                 for kind in KeyType::ALL {
                                     ui.selectable_value(&mut self.kind, kind, kind.label());
                                 }
-                            });
+                            })
+                            .response
+                            .labelled_by(label.id);
                         if self.kind != before {
                             self.path = ssh_dir().join(self.kind.file_name()).display().to_string();
                         }
@@ -142,7 +144,8 @@ impl KeyGenerator {
                     ui.weak("Without a passphrase, anyone who gets the file can use the key.");
                 }
                 if let Some(error) = &self.error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
+                    ui.add_space(6.0);
+                    crate::widgets::error_message(ui, error);
                 }
                 crate::dialogs::footer(ui, |ui| {
                     if ui.button("Cancel").clicked() {
@@ -248,10 +251,13 @@ impl KeyConverter {
                     };
                 }
                 if let Some(done) = &self.done {
-                    ui.label(done);
+                    ui.add_space(6.0);
+                    let connected = crate::theme::colors(ui.visuals()).connected;
+                    crate::widgets::message(ui, crate::icons::CHECK, connected, done);
                 }
                 if let Some(error) = &self.error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
+                    ui.add_space(6.0);
+                    crate::widgets::error_message(ui, error);
                 }
                 crate::dialogs::footer(ui, |ui| {
                     if ui.button("Close").clicked() {
@@ -296,8 +302,9 @@ impl AgentWindow {
         let mut decision = Decision::Pending;
         let mut action = None;
         Modal::new(Id::unique("agent")).frame(crate::theme::dialog_frame(ctx)).show(ctx, |ui| {
-ui.heading("SSH agent");
-ui.add_space(10.0);
+            ui.set_max_width(520.0);
+            ui.heading("SSH agent");
+            ui.add_space(10.0);
             match agent {
                 None => {
                     ui.label("The built-in agent holds your keys in memory and offers them when you log in.");
@@ -313,7 +320,7 @@ ui.add_space(10.0);
                     #[cfg(windows)]
                     let hint = format!("set SSH_AUTH_SOCK={var}");
                     ui.monospace(&hint);
-                    ui.checkbox(use_for_sessions, "Use this agent for Rooste SSH sessions");
+                    crate::widgets::checkbox(ui, use_for_sessions, "Use this agent for Rooste SSH sessions");
                     ui.separator();
                     if self.keys.is_empty() {
                         ui.weak("No keys loaded.");
@@ -322,7 +329,7 @@ ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             ui.label(format!("{} {}", key.algorithm(), key.comment().as_str_lossy()));
                             ui.weak(rooste_keys::fingerprint(key));
-                            if ui.small_button("Remove").clicked() {
+                            if ui.button("Remove").clicked() {
                                 action = Some(AgentAction::Remove(rooste_keys::fingerprint(key)));
                             }
                         });
@@ -343,7 +350,7 @@ ui.add_space(10.0);
                 }
             }
             if let Some(error) = &self.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
+                crate::widgets::error_message(ui, error);
             }
 ui.add_space(6.0);
 ui.label(RichText::new("Keys are kept only while Rooste SSH runs.").small().weak());

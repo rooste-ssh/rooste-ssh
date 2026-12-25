@@ -5,6 +5,8 @@ use egui::{Id, Modal};
 use rooste_core::Profile;
 
 use crate::dialogs::Decision;
+use crate::icons;
+use crate::widgets::Row;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -135,33 +137,70 @@ pub fn show(
     commands: &[(String, Command)],
 ) -> Decision<Command> {
     let mut decision = Decision::Pending;
+    let selected_id = Id::unique("command-palette-selected");
+    // Near the top, so the list grows and shrinks downwards only.
+    let area = Modal::default_area(Id::unique("command-palette"))
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 80.0));
     let response = Modal::new(Id::unique("command-palette"))
-        .frame(crate::theme::dialog_frame(ctx))
+        .area(area)
+        .frame(crate::theme::dialog_frame(ctx).inner_margin(10))
         .show(ctx, |ui| {
-            ui.set_width(420.0);
+            ui.set_width(520.0);
+            // Before the text field, which would use the arrow keys itself.
+            let (up, down) = ui.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                )
+            });
+            let c = crate::theme::colors(ui.visuals());
             let edit = ui.add(
                 egui::TextEdit::singleline(query)
-                    .margin(crate::theme::FIELD_MARGIN)
+                    .margin(egui::Margin::symmetric(8, 8))
+                    .prefix(icons::text(icons::SEARCH, 16.0).color(c.muted))
                     .hint_text("Type a command or session name")
                     .desired_width(f32::INFINITY),
             );
             edit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Command"));
             edit.request_focus();
             let matches = filter(commands, query);
+            let last = matches.len().saturating_sub(1);
+            let mut selected: usize = ui.data(|d| d.get_temp(selected_id)).unwrap_or(0);
+            if edit.changed() {
+                selected = 0;
+            }
+            if down {
+                selected = if selected >= last { 0 } else { selected + 1 };
+            }
+            if up {
+                selected = selected.checked_sub(1).unwrap_or(last);
+            }
+            selected = selected.min(last);
+            ui.data_mut(|d| d.insert_temp(selected_id, selected));
             if ui.input(|i| i.key_pressed(egui::Key::Enter))
-                && let Some((_, command)) = matches.first()
+                && let Some((_, command)) = matches.get(selected)
             {
                 decision = Decision::Accept(command.clone());
             }
-            ui.separator();
+            ui.add_space(4.0);
             egui::ScrollArea::vertical()
-                .max_height(300.0)
+                .max_height(380.0)
                 .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
                     if matches.is_empty() {
                         ui.weak("No matching commands");
                     }
-                    for (label, command) in matches {
-                        if ui.selectable_label(false, label).clicked() {
+                    for (index, (label, command)) in matches.into_iter().enumerate() {
+                        let row = Row {
+                            selected: index == selected,
+                            detail: shortcut(command).to_owned(),
+                            ..Row::new(icon(command), c.muted, label)
+                        };
+                        let response = row.show(ui);
+                        if index == selected && (up || down) {
+                            response.scroll_to_me(None);
+                        }
+                        if response.clicked() {
                             decision = Decision::Accept(command.clone());
                         }
                     }
@@ -172,7 +211,47 @@ pub fn show(
     {
         decision = Decision::Cancel;
     }
+    if decision != Decision::Pending {
+        ctx.data_mut(|d| d.remove::<usize>(selected_id));
+    }
     decision
+}
+
+fn icon(command: &Command) -> char {
+    match command {
+        Command::QuickConnect => icons::CONNECT,
+        Command::NewSession => icons::ADD,
+        Command::ImportPutty | Command::ImportSshConfig => icons::IMPORT,
+        Command::Settings => icons::SETTINGS,
+        Command::ToggleFiles => icons::FOLDER,
+        Command::SplitRight => icons::SPLIT_RIGHT,
+        Command::SplitDown => icons::SPLIT_DOWN,
+        Command::ToggleBroadcast | Command::TmuxToggleSyncPanes => icons::BROADCAST,
+        Command::ToggleSessionManager => icons::SIDEBAR,
+        Command::Find => icons::SEARCH,
+        Command::ToggleLog => icons::LOGGING,
+        Command::ToggleRecording => icons::RECORDING,
+        Command::CloseTab | Command::TmuxDetach => icons::CLOSE,
+        Command::OpenScriptsFolder => icons::FOLDER_OPEN,
+        Command::Connect(_)
+        | Command::DuplicateTab
+        | Command::ZoomIn
+        | Command::ZoomOut
+        | Command::ResetZoom
+        | Command::RunScript(_)
+        | Command::TmuxNewWindow => icons::TERMINAL,
+    }
+}
+
+/// The command's keyboard shortcut, if it has one.
+fn shortcut(command: &Command) -> &'static str {
+    match command {
+        Command::Find => "Ctrl+Shift+F",
+        Command::ZoomIn => "Ctrl +",
+        Command::ZoomOut => "Ctrl −",
+        Command::ResetZoom => "Ctrl 0",
+        _ => "",
+    }
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@ use rooste_protocols::ssh::UnknownHostKey;
 
 use crate::picker::{PickId, PickKind, Picker, path_row};
 use crate::session::PromptKind;
+use crate::widgets;
 
 /// Outcome of a dialog for one frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,10 +25,59 @@ fn labeled(
     label: &str,
     add: impl FnOnce(&mut Ui) -> egui::Response,
 ) -> egui::Response {
-    let label = ui.label(label);
+    let label = form_label(ui, label);
     let response = add(ui).labelled_by(label.id);
     ui.end_row();
     response
+}
+
+/// A label in the first column of a form.
+pub fn form_label(ui: &mut Ui, text: &str) -> egui::Response {
+    let muted = crate::theme::colors(ui.visuals()).muted;
+    ui.label(egui::RichText::new(text).color(muted))
+}
+
+/// A form row with the host and, at its end, the port.
+pub fn host_and_port(
+    ui: &mut Ui,
+    host: &mut String,
+    port: &mut String,
+    default_port: &str,
+) -> (egui::Response, egui::Response) {
+    const PORT_WIDTH: f32 = 64.0;
+    let label = form_label(ui, "Host");
+    let size = egui::vec2(crate::theme::FIELD_WIDTH, ui.spacing().interact_size.y);
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    let responses = ui
+        .allocate_ui_with_layout(size, layout, |ui| {
+            let port_label = ui.fonts_mut(|f| {
+                let font = egui::FontId::proportional(14.0);
+                f.layout_no_wrap("Port".into(), font, egui::Color32::PLACEHOLDER)
+                    .size()
+                    .x
+            });
+            let gaps = 2.0 * ui.spacing().item_spacing.x;
+            let host = ui
+                .add(
+                    egui::TextEdit::singleline(host)
+                        .margin(crate::theme::FIELD_MARGIN)
+                        .desired_width(size.x - PORT_WIDTH - port_label - gaps),
+                )
+                .labelled_by(label.id);
+            let label = form_label(ui, "Port");
+            let port = ui
+                .add(
+                    egui::TextEdit::singleline(port)
+                        .margin(crate::theme::FIELD_MARGIN)
+                        .hint_text(default_port.to_owned())
+                        .desired_width(PORT_WIDTH),
+                )
+                .labelled_by(label.id);
+            (host, port)
+        })
+        .inner;
+    ui.end_row();
+    responses
 }
 
 fn text(ui: &mut Ui, label: &str, value: &mut String) -> egui::Response {
@@ -40,19 +90,19 @@ fn text(ui: &mut Ui, label: &str, value: &mut String) -> egui::Response {
     })
 }
 
-/// A dialog's bottom row, below a separator and aligned right. `add` adds
+/// A dialog's bottom row, aligned right. `add` adds
 /// the buttons from right to left.
 pub fn footer(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     // As wide as the content above, so the dialog doesn't stretch.
     let width = ui.min_rect().width().max(240.0);
-    ui.add_space(12.0);
-    ui.allocate_ui(egui::vec2(width, 0.0), |ui| {
-        ui.set_width(width);
-        ui.separator();
+    ui.add_space(16.0);
+    let size = egui::vec2(width, 32.0);
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        ui.spacing_mut().interact_size.y = 32.0;
+        ui.spacing_mut().button_padding.x = 16.0;
+        add(ui);
     });
-    ui.add_space(4.0);
-    let size = egui::vec2(width, ui.spacing().interact_size.y);
-    ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), add);
 }
 
 /// Checkboxes stacked in one grid cell, closer together than grid rows.
@@ -95,6 +145,18 @@ pub struct ProfileEditor {
     pub password: String,
     pub is_new: bool,
     pub error: Option<String>,
+    pub section: Section,
+}
+
+/// The parts of the session editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Connection,
+    /// How to log in (SSH only).
+    Login,
+    /// Jump host, forwarding and tunnels (SSH only).
+    Network,
+    Extras,
 }
 
 impl ProfileEditor {
@@ -112,6 +174,7 @@ impl ProfileEditor {
             profile,
             is_new,
             error: None,
+            section: Section::Connection,
         }
     }
 
@@ -179,179 +242,59 @@ impl ProfileEditor {
         Modal::new(Id::unique("profile-editor"))
             .frame(crate::theme::dialog_frame(ctx))
             .show(ctx, |ui| {
+                ui.set_width(EDITOR_WIDTH);
                 ui.heading(title);
                 ui.add_space(10.0);
-                // Leave room for the heading and buttons in small windows.
-                let max_height = (ctx.content_rect().height() - 180.0).max(200.0);
+                if self.profile.protocol == Protocol::Ssh {
+                    let sections = [
+                        (Section::Connection, "Connection"),
+                        (Section::Login, "Login"),
+                        (Section::Network, "Tunnels and forwarding"),
+                        (Section::Extras, "Extras"),
+                    ];
+                    widgets::segmented(ui, &mut self.section, &sections);
+                } else {
+                    if matches!(self.section, Section::Login | Section::Network) {
+                        self.section = Section::Connection;
+                    }
+                    let sections = [
+                        (Section::Connection, "Connection"),
+                        (Section::Extras, "Extras"),
+                    ];
+                    widgets::segmented(ui, &mut self.section, &sections);
+                }
+                ui.add_space(12.0);
+                let fields = if self.profile.protocol == Protocol::Serial {
+                    410.0
+                } else {
+                    280.0
+                };
+                // The same height in every section, so the dialog doesn't
+                // jump; less in small windows, for the heading and buttons.
+                let height = (ctx.content_rect().height() - 240.0).clamp(140.0, fields);
                 egui::ScrollArea::vertical()
-                    .max_height(max_height)
+                    .id_salt(self.section as u8)
+                    .auto_shrink(false)
+                    .min_scrolled_height(height)
+                    .max_height(height)
                     .show(ui, |ui| {
-                        egui::Grid::new("profile-fields")
+                        egui::Grid::new(("profile-fields", self.section as u8))
                             .num_columns(2)
+                            .min_col_width(LABEL_WIDTH)
                             .spacing(crate::theme::FORM_SPACING)
-                            .show(ui, |ui| {
-                                let p = &mut self.profile;
-                                text(ui, "Name", &mut p.name);
-                                labeled(ui, "Folder", |ui| {
-                                    let size = egui::vec2(
-                                        crate::theme::FIELD_WIDTH,
-                                        ui.spacing().interact_size.y,
-                                    );
-                                    let layout = egui::Layout::right_to_left(egui::Align::Center);
-                                    ui.allocate_ui_with_layout(size, layout, |ui| {
-                                        if !folders.is_empty() {
-                                            ui.menu_button("⏷", |ui| {
-                                                for folder in folders {
-                                                    if ui.button(folder).clicked() {
-                                                        p.folder = folder.clone();
-                                                        ui.close();
-                                                    }
-                                                }
-                                            });
-                                        }
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut p.folder)
-                                                .margin(crate::theme::FIELD_MARGIN)
-                                                .hint_text("e.g. Work/Production")
-                                                .desired_width(f32::INFINITY),
-                                        )
-                                    })
-                                    .inner
-                                });
-                                labeled(ui, "Protocol", |ui| {
-                                    egui::ComboBox::from_id_salt("protocol")
-                                        .selected_text(protocol_name(p.protocol))
-                                        .show_ui(ui, |ui| {
-                                            for protocol in Protocol::ALL {
-                                                ui.selectable_value(
-                                                    &mut p.protocol,
-                                                    protocol,
-                                                    protocol_name(protocol),
-                                                );
-                                            }
-                                        })
-                                        .response
-                                });
-                                if p.protocol == Protocol::Serial {
-                                    serial_fields(ui, &mut p.host, &mut p.serial, ports);
-                                } else {
-                                    text(ui, "Host", &mut p.host);
-                                    let default_port = p
-                                        .protocol
-                                        .default_port()
-                                        .map(|d| d.to_string())
-                                        .unwrap_or_default();
-                                    labeled(ui, "Port", |ui| {
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut self.port)
-                                                .margin(crate::theme::FIELD_MARGIN)
-                                                .hint_text(default_port)
-                                                .desired_width(80.0),
-                                        )
-                                    });
-                                }
-                                if p.protocol == Protocol::Ssh {
-                                    text(ui, "User", &mut p.user);
-                                    path_row(
-                                        ui,
-                                        "Key file",
-                                        &mut self.key_file,
-                                        picker,
-                                        PickId::ProfileKeyFile,
-                                        PickKind::OpenFile,
-                                    );
-                                    checkboxes(ui, |ui| {
-                                        ui.checkbox(&mut p.use_agent, "Use SSH agent");
-                                        ui.checkbox(&mut p.allow_legacy, "Allow legacy algorithms")
-        .on_hover_text("Offer outdated SHA-1 and CBC algorithms for old devices");
-                                        ui.checkbox(
-                                            &mut p.save_password,
-                                            "Save password in the system keyring",
-                                        );
-                                    });
-                                    if p.save_password {
-                                        labeled(ui, "Password", |ui| {
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut self.password)
-                                                    .margin(crate::theme::FIELD_MARGIN)
-                                                    .password(true)
-                                                    .hint_text("unchanged")
-                                                    .desired_width(crate::theme::FIELD_WIDTH),
-                                            )
-                                        });
-                                    }
-
-                                    text(ui, "Jump host", &mut self.proxy_jump);
-                                    checkboxes(ui, |ui| {
-                                        ui.checkbox(&mut p.forward_agent, "Forward SSH agent");
-                                        ui.checkbox(&mut p.forward_x11, "Forward X11")
-                                            .on_hover_text(
-                                                "Show the server's graphical programs here. \
-                                                 Needs a local X server (on Windows e.g. VcXsrv).",
-                                            );
-                                        ui.checkbox(
-                                            &mut p.tmux_auto_attach,
-                                            "Attach to tmux (-CC) on connect",
-                                        )
-                                        .on_hover_text(
-                                            "Run `tmux -u -CC new-session -A -s <session>` automatically \
-                                             so remote tmux windows and splits open as native tabs and panes.",
-                                        );
-                                    });
-                                    if p.tmux_auto_attach {
-                                        labeled(ui, "tmux session", |ui| {
-                                            ui.add(
-                                                egui::TextEdit::singleline(
-                                                    &mut p.tmux_session_name,
-                                                )
-                                                .margin(crate::theme::FIELD_MARGIN)
-                                                .hint_text("main")
-                                                .desired_width(crate::theme::FIELD_WIDTH),
-                                            )
-                                        });
-                                    }
-                                }
-                                labeled(ui, "Run on connect", |ui| {
-                                    let shown = if p.on_connect_script.is_empty() {
-                                        "Nothing".to_owned()
-                                    } else {
-                                        p.on_connect_script.clone()
-                                    };
-                                    egui::ComboBox::from_id_salt("on-connect-script")
-                                        .selected_text(shown)
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(
-                                                &mut p.on_connect_script,
-                                                String::new(),
-                                                "Nothing",
-                                            );
-                                            for name in scripts {
-                                                ui.selectable_value(
-                                                    &mut p.on_connect_script,
-                                                    name.clone(),
-                                                    name,
-                                                );
-                                            }
-                                        })
-                                        .response
-                                        .on_hover_text("A script from the scripts folder to run each time this session connects")
-                                });
-                                text(ui, "Tags", &mut self.tags);
-                                labeled(ui, "Notes", |ui| {
-                                    ui.add(
-                                        egui::TextEdit::multiline(&mut p.notes)
-                                            .margin(crate::theme::FIELD_MARGIN)
-                                            .desired_rows(2)
-                                            .desired_width(crate::theme::FIELD_WIDTH),
-                                    )
-                                });
+                            .show(ui, |ui| match self.section {
+                                Section::Connection => self.connection_fields(ui, folders, ports),
+                                Section::Login => self.login_fields(ui, picker),
+                                Section::Network => self.network_fields(ui),
+                                Section::Extras => self.extra_fields(ui, scripts),
                             });
-                        if self.profile.protocol == Protocol::Ssh {
+                        if self.section == Section::Network {
                             tunnels_ui(ui, &mut self.profile.tunnels);
                         }
                     });
                 if let Some(error) = &self.error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
+                    ui.add_space(8.0);
+                    widgets::error_message(ui, error);
                 }
                 let (save, cancel) = buttons(ui, "Save");
                 if save {
@@ -359,7 +302,15 @@ impl ProfileEditor {
                         Ok(profile) => {
                             decision = Decision::Accept((profile, self.password.clone()))
                         }
-                        Err(e) => self.error = Some(e),
+                        Err(e) => {
+                            // Show the fields the message is about.
+                            self.section = if e.starts_with("Tunnel ") {
+                                Section::Network
+                            } else {
+                                Section::Connection
+                            };
+                            self.error = Some(e);
+                        }
                     }
                 }
                 if cancel {
@@ -368,12 +319,191 @@ impl ProfileEditor {
             });
         decision
     }
+
+    fn connection_fields(&mut self, ui: &mut Ui, folders: &[String], ports: &[String]) {
+        let p = &mut self.profile;
+        text(ui, "Name", &mut p.name);
+        labeled(ui, "Protocol", |ui| {
+            let choices = Protocol::ALL.map(|protocol| (protocol, protocol_name(protocol)));
+            widgets::segmented(ui, &mut p.protocol, &choices)
+        });
+        if p.protocol == Protocol::Serial {
+            serial_fields(ui, &mut p.host, &mut p.serial, ports);
+        } else {
+            let default_port = p
+                .protocol
+                .default_port()
+                .map(|d| d.to_string())
+                .unwrap_or_default();
+            host_and_port(ui, &mut p.host, &mut self.port, &default_port);
+        }
+        if p.protocol == Protocol::Ssh {
+            text(ui, "User", &mut p.user);
+        }
+        labeled(ui, "Folder", |ui| {
+            with_choices(ui, folders, None, |ui, chosen| {
+                if let Some(folder) = chosen {
+                    p.folder = folder;
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut p.folder)
+                        .margin(crate::theme::FIELD_MARGIN)
+                        .hint_text("e.g. Work/Production")
+                        .desired_width(f32::INFINITY),
+                )
+            })
+        });
+        text(ui, "Tags", &mut self.tags);
+    }
+
+    fn login_fields(&mut self, ui: &mut Ui, picker: &mut Picker) {
+        let p = &mut self.profile;
+        path_row(
+            ui,
+            "Key file",
+            &mut self.key_file,
+            picker,
+            PickId::ProfileKeyFile,
+            PickKind::OpenFile,
+        );
+        checkboxes(ui, |ui| {
+            widgets::checkbox(ui, &mut p.use_agent, "Use SSH agent");
+            widgets::checkbox(
+                ui,
+                &mut p.save_password,
+                "Save password in the system keyring",
+            );
+        });
+        if p.save_password {
+            labeled(ui, "Password", |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.password)
+                        .margin(crate::theme::FIELD_MARGIN)
+                        .password(true)
+                        .hint_text("unchanged")
+                        .desired_width(crate::theme::FIELD_WIDTH),
+                )
+            });
+        }
+        checkboxes(ui, |ui| {
+            widgets::checkbox(ui, &mut p.allow_legacy, "Allow legacy algorithms")
+                .on_hover_text("Offer outdated SHA-1 and CBC algorithms for old devices");
+        });
+    }
+
+    fn network_fields(&mut self, ui: &mut Ui) {
+        let p = &mut self.profile;
+        text(ui, "Jump host", &mut self.proxy_jump)
+            .on_hover_text("Connect through this server first (ProxyJump)");
+        checkboxes(ui, |ui| {
+            widgets::checkbox(ui, &mut p.forward_agent, "Forward SSH agent");
+            widgets::checkbox(ui, &mut p.forward_x11, "Forward X11").on_hover_text(
+                "Show the server's graphical programs here. \
+                 Needs a local X server (on Windows e.g. VcXsrv).",
+            );
+        });
+    }
+
+    fn extra_fields(&mut self, ui: &mut Ui, scripts: &[String]) {
+        let p = &mut self.profile;
+        labeled(ui, "Run on connect", |ui| {
+            let shown = if p.on_connect_script.is_empty() {
+                "Nothing".to_owned()
+            } else {
+                p.on_connect_script.clone()
+            };
+            egui::ComboBox::from_id_salt("on-connect-script")
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut p.on_connect_script, String::new(), "Nothing");
+                    for name in scripts {
+                        ui.selectable_value(&mut p.on_connect_script, name.clone(), name);
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "A script from the scripts folder to run each time this session connects",
+                )
+        });
+        if p.protocol == Protocol::Ssh {
+            checkboxes(ui, |ui| {
+                widgets::checkbox(
+                    ui,
+                    &mut p.tmux_auto_attach,
+                    "Attach to tmux (-CC) on connect",
+                )
+                .on_hover_text(
+                    "Run `tmux -u -CC new-session -A -s <session>` automatically \
+                         so remote tmux windows and splits open as native tabs and panes.",
+                );
+            });
+            if p.tmux_auto_attach {
+                labeled(ui, "tmux session", |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut p.tmux_session_name)
+                            .margin(crate::theme::FIELD_MARGIN)
+                            .hint_text("main")
+                            .desired_width(crate::theme::FIELD_WIDTH),
+                    )
+                });
+            }
+        }
+        labeled(ui, "Notes", |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut p.notes)
+                    .margin(crate::theme::FIELD_MARGIN)
+                    .desired_rows(5)
+                    .desired_width(crate::theme::FIELD_WIDTH),
+            )
+        });
+    }
+}
+
+/// Wide enough for the section names and a tunnel's fields.
+const EDITOR_WIDTH: f32 = 440.0;
+/// The first column of forms, so sections line up.
+pub const LABEL_WIDTH: f32 = 104.0;
+
+/// A text field with a button that lists `choices` to fill it with. `empty`
+/// is shown when there are none; without it, there is no button then.
+fn with_choices(
+    ui: &mut Ui,
+    choices: &[String],
+    empty: Option<&str>,
+    field: impl FnOnce(&mut Ui, Option<String>) -> egui::Response,
+) -> egui::Response {
+    let size = egui::vec2(crate::theme::FIELD_WIDTH, ui.spacing().interact_size.y);
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        let mut chosen = None;
+        if !choices.is_empty() || empty.is_some() {
+            let caret = crate::icons::text(crate::icons::CARET_DOWN, 13.0);
+            let menu = ui.menu_button(caret, |ui| {
+                if let (true, Some(text)) = (choices.is_empty(), empty) {
+                    ui.weak(text);
+                }
+                for choice in choices {
+                    if ui.button(choice).clicked() {
+                        chosen = Some(choice.clone());
+                        ui.close();
+                    }
+                }
+            });
+            menu.response
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Choose"));
+        }
+        field(ui, chosen)
+    })
+    .inner
 }
 
 fn serial_fields(ui: &mut Ui, port: &mut String, serial: &mut SerialSettings, ports: &[String]) {
     labeled(ui, "Serial port", |ui| {
-        ui.horizontal(|ui| {
-            let response = ui.add(
+        with_choices(ui, ports, Some("No serial ports found"), |ui, chosen| {
+            if let Some(name) = chosen {
+                *port = name;
+            }
+            ui.add(
                 egui::TextEdit::singleline(port)
                     .margin(crate::theme::FIELD_MARGIN)
                     .hint_text(if cfg!(windows) {
@@ -381,22 +511,9 @@ fn serial_fields(ui: &mut Ui, port: &mut String, serial: &mut SerialSettings, po
                     } else {
                         "/dev/ttyUSB0"
                     })
-                    .desired_width(270.0),
-            );
-            ui.menu_button("⏷", |ui| {
-                if ports.is_empty() {
-                    ui.weak("No serial ports found");
-                }
-                for name in ports {
-                    if ui.button(name).clicked() {
-                        *port = name.clone();
-                        ui.close();
-                    }
-                }
-            });
-            response
+                    .desired_width(f32::INFINITY),
+            )
         })
-        .inner
     });
     labeled(ui, "Speed (baud)", |ui| {
         egui::ComboBox::from_id_salt("baud")
@@ -409,41 +526,36 @@ fn serial_fields(ui: &mut Ui, port: &mut String, serial: &mut SerialSettings, po
             .response
     });
     labeled(ui, "Data bits", |ui| {
-        ui.horizontal(|ui| {
-            for bits in 5..=8u8 {
-                ui.selectable_value(&mut serial.data_bits, bits, bits.to_string());
-            }
-        })
-        .response
+        let choices = [(5, "5"), (6, "6"), (7, "7"), (8, "8")];
+        widgets::segmented(ui, &mut serial.data_bits, &choices)
     });
     labeled(ui, "Parity", |ui| {
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut serial.parity, Parity::None, "None");
-            ui.selectable_value(&mut serial.parity, Parity::Odd, "Odd");
-            ui.selectable_value(&mut serial.parity, Parity::Even, "Even");
-        })
-        .response
+        let choices = [
+            (Parity::None, "None"),
+            (Parity::Odd, "Odd"),
+            (Parity::Even, "Even"),
+        ];
+        widgets::segmented(ui, &mut serial.parity, &choices)
     });
     labeled(ui, "Stop bits", |ui| {
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut serial.stop_bits, 1, "1");
-            ui.selectable_value(&mut serial.stop_bits, 2, "2");
-        })
-        .response
+        widgets::segmented(ui, &mut serial.stop_bits, &[(1, "1"), (2, "2")])
     });
     labeled(ui, "Flow control", |ui| {
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut serial.flow_control, FlowControl::None, "None");
-            ui.selectable_value(&mut serial.flow_control, FlowControl::XonXoff, "XON/XOFF");
-            ui.selectable_value(&mut serial.flow_control, FlowControl::RtsCts, "RTS/CTS");
-        })
-        .response
+        let choices = [
+            (FlowControl::None, "None"),
+            (FlowControl::XonXoff, "XON/XOFF"),
+            (FlowControl::RtsCts, "RTS/CTS"),
+        ];
+        widgets::segmented(ui, &mut serial.flow_control, &choices)
     });
 }
 
 fn tunnels_ui(ui: &mut Ui, tunnels: &mut Vec<Tunnel>) {
-    ui.add_space(6.0);
-    ui.label(egui::RichText::new("Port forwarding").strong());
+    ui.add_space(12.0);
+    widgets::section(ui, "Port forwarding");
+    if tunnels.is_empty() {
+        ui.weak("Reach a service on the server's network as if it ran here, or the reverse.");
+    }
     let mut remove = None;
     for (i, tunnel) in tunnels.iter_mut().enumerate() {
         ui.horizontal(|ui| {
@@ -458,7 +570,9 @@ fn tunnels_ui(ui: &mut Ui, tunnels: &mut Vec<Tunnel>) {
                     ui.selectable_value(&mut tunnel.kind, TunnelKind::Local, "Local");
                     ui.selectable_value(&mut tunnel.kind, TunnelKind::Remote, "Remote");
                     ui.selectable_value(&mut tunnel.kind, TunnelKind::Dynamic, "SOCKS");
-                });
+                })
+                .response
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Kind"));
             ui.add(
                 egui::TextEdit::singleline(&mut tunnel.listen)
                     .margin(crate::theme::FIELD_MARGIN)
@@ -467,7 +581,7 @@ fn tunnels_ui(ui: &mut Ui, tunnels: &mut Vec<Tunnel>) {
             )
             .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Listen"));
             if tunnel.kind != TunnelKind::Dynamic {
-                ui.label("->");
+                ui.weak("to");
                 ui.add(
                     egui::TextEdit::singleline(&mut tunnel.target)
                         .margin(crate::theme::FIELD_MARGIN)
@@ -476,11 +590,7 @@ fn tunnels_ui(ui: &mut Ui, tunnels: &mut Vec<Tunnel>) {
                 )
                 .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Target"));
             }
-            if ui
-                .small_button("×")
-                .on_hover_text("Remove tunnel")
-                .clicked()
-            {
+            if widgets::icon_button(ui, crate::icons::DELETE, "Remove tunnel").clicked() {
                 remove = Some(i);
             }
         });
@@ -488,7 +598,7 @@ fn tunnels_ui(ui: &mut Ui, tunnels: &mut Vec<Tunnel>) {
     if let Some(i) = remove {
         tunnels.remove(i);
     }
-    if ui.button("Add tunnel").clicked() {
+    if widgets::button_with_icon(ui, crate::icons::ADD, "Add tunnel").clicked() {
         tunnels.push(Tunnel::default());
     }
 }
@@ -517,56 +627,79 @@ impl SettingsEditor {
                 ui.heading("Settings");
                 ui.add_space(10.0);
                 let s = &mut self.settings;
-                egui::Grid::new("settings-fields")
-                    .num_columns(2)
-                    .spacing(crate::theme::FORM_SPACING)
+                let height = (ctx.content_rect().height() - 200.0).max(160.0);
+                egui::ScrollArea::vertical()
+                    .max_height(height)
                     .show(ui, |ui| {
-                        labeled(ui, "Font size", |ui| {
-                            ui.add(egui::Slider::new(&mut s.font_size, 8.0..=32.0).step_by(1.0))
+                        widgets::section(ui, "Appearance");
+                        settings_grid(ui, "appearance", |ui| {
+                            labeled(ui, "Theme", |ui| {
+                                let choices = [(Theme::Dark, "Dark"), (Theme::Light, "Light")];
+                                widgets::segmented(ui, &mut s.theme, &choices)
+                            });
+                            labeled(ui, "Font size", |ui| {
+                                ui.add(egui::Slider::new(&mut s.font_size, 8.0..=32.0).step_by(1.0))
+                            });
                         });
-                        labeled(ui, "Scrollback lines", |ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut s.scrollback_lines)
-                                    .range(100..=200_000)
-                                    .speed(100),
+                        ui.add_space(12.0);
+                        widgets::section(ui, "Terminal");
+                        settings_grid(ui, "terminal", |ui| {
+                            labeled(ui, "Scrollback lines", |ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut s.scrollback_lines)
+                                        .range(100..=200_000)
+                                        .speed(100),
+                                )
+                            });
+                            checkboxes(ui, |ui| {
+                                widgets::checkbox(
+                                    ui,
+                                    &mut s.copy_on_select,
+                                    "Copy text when selected",
+                                );
+                            });
+                            path_row(
+                                ui,
+                                "Log sessions to",
+                                &mut s.log_dir,
+                                picker,
+                                PickId::LogDir,
+                                PickKind::Folder,
                             )
-                        });
-                        labeled(ui, "Theme", |ui| {
-                            ui.horizontal(|ui| {
-                                ui.selectable_value(&mut s.theme, Theme::Dark, "Dark");
-                                ui.selectable_value(&mut s.theme, Theme::Light, "Light");
-                            })
-                            .response
-                        });
-                        text(ui, "Default user", &mut s.default_user);
-                        path_row(
-                            ui,
-                            "Download folder",
-                            &mut s.download_dir,
-                            picker,
-                            PickId::DownloadDir,
-                            PickKind::Folder,
-                        );
-                        path_row(
-                            ui,
-                            "Log sessions to",
-                            &mut s.log_dir,
-                            picker,
-                            PickId::LogDir,
-                            PickKind::Folder,
-                        )
-                        .on_hover_text(
-                            "Every session's output is saved as text in this folder. \
-                             Leave empty to log only when you start it from a tab.",
-                        );
-                        checkboxes(ui, |ui| {
-                            ui.checkbox(&mut s.copy_on_select, "Copy text when selected");
-                            ui.checkbox(&mut s.confirm_close, "Ask before closing a connected tab");
-                            ui.checkbox(
-                                &mut s.auto_reconnect,
-                                "Reconnect automatically when a connection drops",
+                            .on_hover_text(
+                                "Every session's output is saved as text in this folder. \
+                                 Leave empty to log only when you start it from a tab.",
                             );
-                            ui.checkbox(&mut s.check_updates, "Check for updates at startup");
+                        });
+                        ui.add_space(12.0);
+                        widgets::section(ui, "Connections and files");
+                        settings_grid(ui, "connections", |ui| {
+                            text(ui, "Default user", &mut s.default_user);
+                            path_row(
+                                ui,
+                                "Download folder",
+                                &mut s.download_dir,
+                                picker,
+                                PickId::DownloadDir,
+                                PickKind::Folder,
+                            );
+                            checkboxes(ui, |ui| {
+                                widgets::checkbox(
+                                    ui,
+                                    &mut s.auto_reconnect,
+                                    "Reconnect automatically when a connection drops",
+                                );
+                                widgets::checkbox(
+                                    ui,
+                                    &mut s.confirm_close,
+                                    "Ask before closing a connected tab",
+                                );
+                                widgets::checkbox(
+                                    ui,
+                                    &mut s.check_updates,
+                                    "Check for updates at startup",
+                                );
+                            });
                         });
                     });
                 let (save, cancel) = buttons(ui, "Save");
@@ -579,6 +712,15 @@ impl SettingsEditor {
             });
         decision
     }
+}
+
+fn settings_grid(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
+    ui.add_space(4.0);
+    egui::Grid::new(("settings", id))
+        .num_columns(2)
+        .min_col_width(LABEL_WIDTH)
+        .spacing(crate::theme::FORM_SPACING)
+        .show(ui, add);
 }
 
 /// Ask for a password or key passphrase.
@@ -631,18 +773,16 @@ pub fn prompt(
                 ui.label(instructions.trim());
             }
             if retry {
-                ui.colored_label(
-                    ui.visuals().error_fg_color,
-                    "Not accepted, please try again.",
-                );
+                widgets::error_message(ui, "Not accepted, please try again.");
             }
-            let label = ui.label(label);
+            ui.add_space(4.0);
+            let label = form_label(ui, &label);
             let response = ui
                 .add(
                     egui::TextEdit::singleline(input)
                         .margin(crate::theme::FIELD_MARGIN)
                         .password(hidden)
-                        .desired_width(280.0),
+                        .desired_width(crate::theme::FIELD_WIDTH),
                 )
                 .labelled_by(label.id);
             if !response.has_focus() && !response.lost_focus() {
@@ -682,7 +822,12 @@ pub fn host_key(ctx: &egui::Context, key: &UnknownHostKey) -> Decision<()> {
             ));
             ui.add_space(6.0);
             ui.label(format!("{} key fingerprint:", key.algorithm));
-            ui.monospace(&key.fingerprint);
+            let well = crate::theme::colors(ui.visuals()).well;
+            egui::Frame::new()
+                .fill(well)
+                .corner_radius(crate::theme::RADIUS)
+                .inner_margin(10)
+                .show(ui, |ui| ui.monospace(&key.fingerprint));
             let (trust, cancel) = buttons(ui, "Trust and connect");
             if trust {
                 decision = Decision::Accept(());
@@ -707,6 +852,7 @@ pub fn confirm(
         .show(ctx, |ui| {
             ui.set_max_width(420.0);
             ui.heading(title);
+            ui.add_space(4.0);
             ui.label(text);
             let (yes, cancel) = buttons_with(ui, accept, crate::theme::danger_button);
             if yes {

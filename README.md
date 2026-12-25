@@ -41,7 +41,7 @@ session manager, an SFTP file panel, port forwarding, and built-in key tools and
       <p><b>SFTP file panel</b>: browse the server, download or upload files and folders.</p>
     </td>
     <td width="50%">
-      <img src="docs/images/editor.png" alt="The session editor with a jump host and two tunnels">
+      <img src="docs/images/editor.png" alt="The session editor's tunnels section with a jump host and two tunnels">
       <p><b>Saved sessions</b>: jump hosts, tags and tunnels that start with the session.</p>
     </td>
   </tr>
@@ -106,7 +106,8 @@ desktop app) and `rooste-cli` (command line).
 
 ## Using it
 
-Start **Rooste SSH**, then either fill in the quick-connect form or add a session with **➕**.
+Start **Rooste SSH**, then either fill in the quick-connect form or add a session with **+**
+above the session list.
 Double-click a saved session to connect. Right-click a session or a tab for more actions.
 
 | Shortcut | Action |

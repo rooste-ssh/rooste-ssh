@@ -191,7 +191,7 @@ pub fn path_row(
     id: PickId,
     kind: PickKind,
 ) -> egui::Response {
-    let label = ui.label(label);
+    let label = crate::dialogs::form_label(ui, label);
     let size = egui::vec2(crate::theme::FIELD_WIDTH, ui.spacing().interact_size.y);
     let layout = egui::Layout::right_to_left(egui::Align::Center);
     let response = ui
