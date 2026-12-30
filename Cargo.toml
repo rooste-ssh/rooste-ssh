@@ -64,7 +64,7 @@ russh-sftp = "4.0.0"
 # are features too: enable what algorithms.rs offers (SHA-1 and AES-CBC for
 # legacy mode), encrypted/PuTTY key files and ML-DSA (post-quantum) keys.
 # No DSA or 3DES.
-russh = { version = "0.66.1", default-features = false, features = [
+russh = { version = "0.67.1", default-features = false, features = [
     "ring",
     "flate2",
     "key-rsa",
