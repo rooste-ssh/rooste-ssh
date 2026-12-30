@@ -58,7 +58,7 @@ md5 = "0.8.1"
 rand = "0.10.3"
 rfd = "0.18.0"
 rhai = { version = "1.26.1", default-features = false, features = ["std"] }
-rpassword = "7.5.4"
+rpassword = "8.0.0"
 russh-sftp = "4.0.0"
 # Defaults off to use ring instead of aws-lc-rs. Since 0.66 the algorithms
 # are features too: enable what algorithms.rs offers (SHA-1 and AES-CBC for
